@@ -30,6 +30,7 @@ from scipy import stats
 from scipy.ndimage import uniform_filter1d
 
 from lc_utils import quality_check, zdcf, best_lag_from_zdcf, prep_lc
+from rubin_settings_patch import SETTINGS_ZTF, SETTINGS_RUBIN
 
 # ══════════════════════════════════════════════════════════════════════════════
 # CONFIGURATION
@@ -454,6 +455,11 @@ def process_seed(task):
                     sep_arcsec=sep,
                     delay_uncertain=delay_uncertain)
 
+                # Flag delays whose ZDCF peak is too broad to constrain the lag
+                _lu, _bl = result.get("lag_uncertainty"), result.get("best_lag")
+                if _lu is not None and _bl and _lu / abs(_bl) > 0.30:
+                    delay_uncertain = True
+
                 if (result["total_score"] >= SETTINGS["min_score"] and
                         result["rungs_passed"] >= SETTINGS["min_rungs"]):
 
@@ -629,7 +635,18 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int,
                         default=min(4, multiprocessing.cpu_count()))
     parser.add_argument("--resume",  action="store_true")
+    parser.add_argument(
+        "--settings",
+        default="ztf",
+        choices=["ztf", "rubin"],
+        help="Settings profile: ztf or rubin"
+    )
     args = parser.parse_args()
+
+    SETTINGS = SETTINGS_RUBIN if args.settings == "rubin" else SETTINGS_ZTF
+    print(f"Settings: {args.settings.upper()}  "
+          f"min_sep={SETTINGS['min_sep']}\"  "
+          f"zdcf_bin={SETTINGS['zdcf_bin']}d")
 
     seeds = load_seeds(args.seeds)
     run(seeds, workers=args.workers, resume=args.resume)

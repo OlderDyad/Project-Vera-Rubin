@@ -690,12 +690,12 @@ def load_and_tag_pipeline_detections(conn):
     tagged = 0
     try:
         rows = conn.execute(
-            "SELECT anchor, lag_days FROM candidates"
+            "SELECT anchor, lag_days, lag_unc FROM candidates"
         ).fetchall()
     except:
         rows = []
 
-    for anchor, lag in rows:
+    for anchor, lag, lag_unc in rows:
         key = anchor.replace(" ", "")
         if key in KNOWN_LENSES:
             info = KNOWN_LENSES[key]
@@ -706,6 +706,7 @@ def load_and_tag_pipeline_detections(conn):
                 info["sep"], abs(lag),
                 info["pub_delay"],
                 H0_ref=info["H0_ref"],
+                plateau_err_d=(lag_unc if lag_unc is not None else 100.0),
                 sys_pct=info["sys_pct"],
                 lens_type=info["lens_type"],
                 survey="ZTF"

@@ -215,25 +215,35 @@ def print_consolidated_summary(before, after, results):
             pass
 
         try:
-            h0_rows = conn.execute("""
-                SELECT lens, H0_estimate, H0_uncertainty, z_lens
-                FROM h0_estimates ORDER BY z_lens
-            """).fetchall()
+            try:
+                h0_rows = conn.execute("""
+                    SELECT lens, H0_estimate, H0_uncertainty, z_lens,
+                           COALESCE(delay_uncertain, 0)
+                    FROM h0_estimates ORDER BY z_lens
+                """).fetchall()
+            except Exception:   # older table without delay_uncertain
+                h0_rows = [r + (0,) for r in conn.execute("""
+                    SELECT lens, H0_estimate, H0_uncertainty, z_lens
+                    FROM h0_estimates ORDER BY z_lens
+                """).fetchall()]
             if h0_rows:
                 print()
                 print(f"  H0 estimates:")
                 print(f"  {'Lens':<20} {'z_L':>6} {'H0':>8} {'±':>6}")
                 print(f"  {'─'*20} {'─'*6} {'─'*8} {'─'*6}")
-                for lens, h0, err, zl in h0_rows:
-                    print(f"  {lens:<20} {zl:>6.3f} {h0:>8.1f} {err:>6.1f}")
+                for lens, h0, err, zl, unc in h0_rows:
+                    flag = "  (delay unconstrained — excluded)" if unc else ""
+                    print(f"  {lens:<20} {zl:>6.3f} {h0:>8.1f} {err:>6.1f}{flag}")
 
-                # Combined
+                # Combined — only lenses whose delay passes the precision cut
                 import numpy as np
-                weights = [1/r[2]**2 for r in h0_rows]
+                used = [r for r in h0_rows if not r[4]] or h0_rows
+                weights = [1/r[2]**2 for r in used]
                 W = sum(weights)
-                H0c = sum(w*r[1] for w, r in zip(weights, h0_rows)) / W
+                H0c = sum(w*r[1] for w, r in zip(weights, used)) / W
                 sc  = 1.0 / np.sqrt(W)
-                print(f"  {'COMBINED':<20} {'—':>6} {H0c:>8.1f} {sc:>6.1f}")
+                print(f"  {'COMBINED':<20} {'—':>6} {H0c:>8.1f} {sc:>6.1f}"
+                      f"  ({len(used)} lens{'es' if len(used) != 1 else ''})")
         except Exception:
             pass
 

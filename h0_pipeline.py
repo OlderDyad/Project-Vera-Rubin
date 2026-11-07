@@ -100,14 +100,20 @@ def H0_at_z(z, w0=-1.0, wa=0.0, H0_0=70.0):
 # MODULE 1: H0 ESTIMATOR
 # ══════════════════════════════════════════════════════════════════════
 
-def estimate_h0(lens_name, measured_delay_d, catalog):
+# A delay whose 1-sigma uncertainty exceeds this fraction of the delay is
+# treated as unconstrained: reported, but excluded from the combined H0.
+MAX_FRAC_LAG_UNC = 0.30
+
+def estimate_h0(lens_name, measured_delay_d, catalog, lag_unc=None):
     """
     H0 from time-delay scaling:  H0 = H0_ref × (Δt_pub / Δt_meas)
     For fixed mass model, H0 ∝ 1/Δt.
+    lag_unc: measured ZDCF lag uncertainty (days). Falls back to the
+    catalog's fixed plateau width only when no measurement is available.
     """
     dt_pub  = catalog["published_delay_d"]
     dt_meas = measured_delay_d
-    dt_err  = catalog["zdcf_plateau_err_d"]
+    dt_err  = lag_unc if lag_unc is not None else catalog["zdcf_plateau_err_d"]
     H0_ref  = catalog["published_H0_ref"]
     sys_f   = catalog["mass_model_err_pct"] / 100.0
 
@@ -168,7 +174,7 @@ def save_h0_results(results, db_path="outputs/survey_v3/survey_results.db"):
             published_delay_d REAL, measured_delay_d REAL, delay_err_d REAL,
             H0_estimate REAL, H0_uncertainty REAL,
             frac_stat_pct REAL, frac_sys_pct REAL, frac_total_pct REAL,
-            D_delta_t_Mpc REAL, logged_at TEXT
+            D_delta_t_Mpc REAL, delay_uncertain INTEGER, logged_at TEXT
         )
     """)
     for r in results:
@@ -176,13 +182,14 @@ def save_h0_results(results, db_path="outputs/survey_v3/survey_results.db"):
             INSERT INTO h0_estimates
             (lens, z_lens, z_source, published_delay_d, measured_delay_d,
              delay_err_d, H0_estimate, H0_uncertainty, frac_stat_pct,
-             frac_sys_pct, frac_total_pct, D_delta_t_Mpc, logged_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+             frac_sys_pct, frac_total_pct, D_delta_t_Mpc, delay_uncertain, logged_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (r["lens"], r["z_lens"], r["z_source"],
               r["published_delay_d"], r["measured_delay_d"], r["delay_err_d"],
               r["H0_estimate"], r["H0_uncertainty"],
               r["frac_stat_pct"], r["frac_sys_pct"], r["frac_total_pct"],
-              r["D_delta_t_Mpc"], datetime.now(timezone.utc).isoformat()))
+              r["D_delta_t_Mpc"], int(r.get("delay_uncertain", False)),
+              datetime.now(timezone.utc).isoformat()))
     conn.commit()
     conn.close()
 
@@ -545,13 +552,16 @@ def main():
     for lens_key, catalog in LENS_CATALOG.items():
         if lens_key in pipeline:
             dt_meas = pipeline[lens_key]["lag_d"]
+            lag_unc = pipeline[lens_key]["lag_unc"]
             source  = "ZDCF pipeline"
         else:
             dt_meas = catalog["published_delay_d"]
+            lag_unc = None
             source  = "Published (fallback)"
 
-        r = estimate_h0(lens_key, dt_meas, catalog)
+        r = estimate_h0(lens_key, dt_meas, catalog, lag_unc=lag_unc)
         r["delay_source"] = source
+        r["delay_uncertain"] = (r["delay_err_d"] / dt_meas) > MAX_FRAC_LAG_UNC
         results.append(r)
 
         resid_pct = (dt_meas - catalog["published_delay_d"]) / \
@@ -559,15 +569,27 @@ def main():
         print(f"  {lens_key}  [z_L={catalog['z_lens']}]")
         print(f"    Delay source:    {source}")
         print(f"    Published Δt:    {catalog['published_delay_d']:.0f}d")
-        print(f"    ZDCF plateau:    {dt_meas:.1f}d ± {catalog['zdcf_plateau_err_d']:.0f}d"
+        print(f"    ZDCF plateau:    {dt_meas:.1f}d ± {r['delay_err_d']:.0f}d"
               f"  ({resid_pct:+.1f}% from published)")
+        if r["delay_uncertain"]:
+            print(f"    ⚠ DELAY UNCONSTRAINED: ±{r['delay_err_d']/dt_meas*100:.0f}% "
+                  f"> {MAX_FRAC_LAG_UNC*100:.0f}% — excluded from combined H0")
         print(f"    D_Δt (H0=70):    {r['D_delta_t_Mpc']:.0f} Mpc")
         print(f"    H0:              {r['H0_estimate']:.1f} ± {r['H0_uncertainty']:.1f} km/s/Mpc")
         print(f"    Stat / Sys:      ±{r['frac_stat_pct']:.0f}% / ±{r['frac_sys_pct']:.0f}%")
         print()
 
-    H0_comb, sig_comb = combined_posterior(results)
-    print(f"  ► COMBINED H0 = {H0_comb:.1f} ± {sig_comb:.1f} km/s/Mpc  ({len(results)} lenses)")
+    usable = [r for r in results if not r["delay_uncertain"]]
+    if usable:
+        H0_comb, sig_comb = combined_posterior(usable)
+        print(f"  ► COMBINED H0 = {H0_comb:.1f} ± {sig_comb:.1f} km/s/Mpc  "
+              f"({len(usable)} of {len(results)} lenses — delay-precision cut "
+              f"{MAX_FRAC_LAG_UNC*100:.0f}%)")
+    else:
+        H0_comb, sig_comb = combined_posterior(results)
+        print(f"  ► COMBINED H0 = {H0_comb:.1f} ± {sig_comb:.1f} km/s/Mpc  "
+              f"({len(results)} lenses — NONE pass the delay-precision cut; indicative only)")
+    n_used = len(usable) if usable else len(results)
     print(f"  ► Consistent with full H0 range within uncertainties")
     print(f"  ► Cannot yet discriminate CMB vs SH0ES — expected with 2 lenses")
 
@@ -596,7 +618,7 @@ def main():
     print()
     print("╔══════════════════════════════════════════════════════════════╗")
     print("║  SUMMARY                                                     ║")
-    print(f"║  H0 = {H0_comb:.1f} ± {sig_comb:.1f} km/s/Mpc  (2 cluster lenses)        ║")
+    print(f"║  H0 = {H0_comb:.1f} ± {sig_comb:.1f} km/s/Mpc  ({n_used} cluster lens{'es' if n_used != 1 else ''})        ║")
     print("║  Consistent with CMB and SH0ES within current precision     ║")
     print("║  Dominant uncertainty: cluster mass model (~15-20%)         ║")
     print("║  Path forward: Rubin galaxy lenses → ±0.2 km/s/Mpc        ║")

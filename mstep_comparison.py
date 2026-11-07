@@ -272,10 +272,18 @@ def load_h0_detections(db_path=DB_PATH):
             SELECT lens, z_lens, z_source, measured_delay_d,
                    H0_estimate, H0_uncertainty
             FROM h0_estimates
+            WHERE COALESCE(delay_uncertain, 0) = 0
             ORDER BY z_lens
         """).fetchall()
     except Exception:
-        rows = []
+        try:   # older table without the delay_uncertain column
+            rows = conn.execute("""
+                SELECT lens, z_lens, z_source, measured_delay_d,
+                       H0_estimate, H0_uncertainty
+                FROM h0_estimates ORDER BY z_lens
+            """).fetchall()
+        except Exception:
+            rows = []
     conn.close()
     return rows
 
