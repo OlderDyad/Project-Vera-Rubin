@@ -29,7 +29,7 @@ import requests
 from scipy import stats
 from scipy.ndimage import uniform_filter1d
 
-from lc_utils import quality_check, zdcf, best_lag_from_zdcf, prep_lc
+from lc_utils import quality_check, zdcf, best_lag_from_zdcf, prep_lc, measure_lag
 from rubin_settings_patch import SETTINGS_ZTF, SETTINGS_RUBIN
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -226,26 +226,27 @@ def score_pair(lc_A, lc_B, oid_A, oid_B, sep_arcsec=None, delay_uncertain=False)
         "lag_uncertainty": None,
     }
     best_lag = 0.0
+    lag_shift = 0.0
 
     # ── Rung 1: ZDCF lag detection ─────────────────────────────────────────
     try:
         tA, fA = prep_lc(lc_A); tB, fB = prep_lc(lc_B)
         lag_rng = SETTINGS["lag_range"]
         _bw     = SETTINGS.get("zdcf_bin", 5.0)
-        _nbins  = max(10, int((lag_rng[1]-lag_rng[0]) / _bw))
-        cs, zv, np_ = zdcf(tA, fA, tB, fB, lag_range=lag_rng, n_bins=_nbins)
+        # Per-bin Pearson ZDCF, positive-peak centroid, RSS bootstrap error.
+        # Bins are floored at 5 d: ZTF alert light curves are too sparse for
+        # finer bins to reach the 11-pair minimum per bin.
+        _m = measure_lag(tA, fA, tB, fB, lag_range=lag_rng, bin_days=_bw,
+                         min_bin_days=5.0, n_boot=50, seed=0)
+        cs, zv, np_ = _m["centers"], _m["zdcf"], _m["n_pairs"]
+        best_lag, lag_unc = _m["lag_abs"], _m["lag_unc"]
+        lag_shift = _m["lag"]          # signed: shift B by this to align with A
 
-        # Noise-peak guard: suppress bins with < 8 pairs
-        _min_pairs  = 8
-        zv_filtered = np.where(np_ >= _min_pairs, zv, np.nan)
-        best_lag, lag_unc = best_lag_from_zdcf(cs, zv_filtered, np_)
-
-        valid_zv = np.abs(zv[~np.isnan(zv)])
-        if len(valid_zv) == 0:
+        if np.all(np.isnan(zv)):
             res["rungs"]["rung1"] = {"passed": False, "score": 0.0,
                                      "error": "all-NaN ZDCF"}
             return res
-        pr     = float(np.tanh(valid_zv.max()))
+        pr     = float(_m["peak_r"])
         passed = pr > THRESHOLDS["lag_min_r"]
         res["best_lag"] = best_lag; res["lag_uncertainty"] = lag_unc
         res["rungs"]["rung1"] = {
@@ -258,7 +259,7 @@ def score_pair(lc_A, lc_B, oid_A, oid_B, sep_arcsec=None, delay_uncertain=False)
 
     # ── Rung 2: Flux ratio stability ────────────────────────────────────────
     try:
-        lB2  = lc_B.copy(); lB2["mjd"] += best_lag
+        lB2  = lc_B.copy(); lB2["mjd"] += lag_shift
         tmin = max(lc_A["mjd"].min(), lB2["mjd"].min())
         tmax = min(lc_A["mjd"].max(), lB2["mjd"].max())
         tg   = np.arange(tmin, tmax, 2.0)
@@ -297,7 +298,7 @@ def score_pair(lc_A, lc_B, oid_A, oid_B, sep_arcsec=None, delay_uncertain=False)
 
     # ── Rung 4: Fractional variability match ────────────────────────────────
     try:
-        lB2  = lc_B.copy(); lB2["mjd"] += best_lag
+        lB2  = lc_B.copy(); lB2["mjd"] += lag_shift
         tmin = max(lc_A["mjd"].min(), lB2["mjd"].min())
         tmax = min(lc_A["mjd"].max(), lB2["mjd"].max())
         tg   = np.arange(tmin, tmax, 2.0)
@@ -318,7 +319,7 @@ def score_pair(lc_A, lc_B, oid_A, oid_B, sep_arcsec=None, delay_uncertain=False)
 
     # ── Rung 5: Microlensing signature ──────────────────────────────────────
     try:
-        lB2  = lc_B.copy(); lB2["mjd"] += best_lag
+        lB2  = lc_B.copy(); lB2["mjd"] += lag_shift
         tmin = max(lc_A["mjd"].min(), lB2["mjd"].min())
         tmax = min(lc_A["mjd"].max(), lB2["mjd"].max())
         tg   = np.arange(tmin, tmax, 3.0)
