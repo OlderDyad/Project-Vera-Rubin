@@ -46,9 +46,9 @@ except Exception:
     HAS_ANTARES = False
 
 # ZTF seeing is ~2", so two ZTF objects closer than ~3" are one blended source.
-# This floor applies to ZTF/ALeRCE-sourced pairs; Rubin TAP / ANTARES LSST pairs
-# use SETTINGS["min_sep"] (0.1").
+# Rubin ~0.7" median PSF rejects sub-PSF split-nucleus pairs below 0.7".
 ZTF_MIN_SEP_ARCSEC = 3.0
+RUBIN_MIN_SEP_ARCSEC = 0.7
 SETTINGS_NAME = "default"   # set from --settings; passed to each worker
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -59,7 +59,7 @@ SETTINGS = {
     "min_score":   0.28,
     "min_rungs":   2,
     "radius":      60.0,
-    "min_sep":     0.1,
+    "min_sep":     0.7,
     "pair_sep":    50.0,
     "min_det":     20,
     "lag_range":   (-1500, 1500),
@@ -625,7 +625,7 @@ def process_seed(task):
 
         is_rubin_source = data_source in ("rubin_tap", "antares_lsst")
         effective_min_sep = (
-            SETTINGS["min_sep"] if is_rubin_source
+            max(SETTINGS["min_sep"], RUBIN_MIN_SEP_ARCSEC) if is_rubin_source
             else max(SETTINGS["min_sep"], ZTF_MIN_SEP_ARCSEC)
         )
 
@@ -849,7 +849,7 @@ if __name__ == "__main__":
 
     SETTINGS = SETTINGS_RUBIN if args.settings == "rubin" else SETTINGS_ZTF
     SETTINGS_NAME = args.settings
-    min_sep_desc = (f"{SETTINGS['min_sep']}\" (Rubin TAP/ANTARES LSST; "
+    min_sep_desc = (f"{max(SETTINGS['min_sep'], RUBIN_MIN_SEP_ARCSEC)}\" (Rubin TAP/ANTARES LSST; "
                     f"{ZTF_MIN_SEP_ARCSEC}\" ZTF fallback)"
                     if args.settings == "rubin"
                     else f"{max(SETTINGS['min_sep'], ZTF_MIN_SEP_ARCSEC)}\" (ZTF floor)")

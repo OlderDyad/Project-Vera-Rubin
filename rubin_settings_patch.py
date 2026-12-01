@@ -30,7 +30,7 @@ SETTINGS_RUBIN = {
     "min_score":   0.25,   # slightly lower — better data quality compensates
     "min_rungs":   2,
     "radius":      30.0,   # tighter — Rubin catalog is denser, fewer false pairs
-    "min_sep":     0.6,    # Rubin ~0.7" median PSF — filters <0.6" split-locus jitter
+    "min_sep":     0.7,    # Rubin ~0.7" median PSF — rejects sub-PSF split-nucleus pairs
     "pair_sep":    50.0,   # keep wide ceiling — still want cluster lenses too
     "min_det":     20,     # lower — Rubin cadence is nightly, builds up fast
     "lag_range":   (-1500, 1500),   # wider — some cluster delays exceed 900d

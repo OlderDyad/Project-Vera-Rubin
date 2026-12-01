@@ -187,6 +187,58 @@ def _query_simbad_midpoint(ra: float, dec: float, radius_arcsec: float = 5.0) ->
         return "", f"ERR:{exc}"
 
 
+def check_dp2_object_pair(
+    obj_a: Optional[dict],
+    obj_b: Optional[dict],
+    sep_arcsec: float,
+) -> tuple[bool, str, dict]:
+    """Pure DP2 Object pair filter (separation, distinct ID, mag/contrast, morphology, g-i color)."""
+    if not (MIN_SEP_ARCSEC <= sep_arcsec <= MAX_SEP_ARCSEC):
+        return False, "sep_outside_window", {}
+    if obj_a is None or obj_b is None:
+        return False, "missing_dp2_object", {}
+    if obj_a["objectId"] == obj_b["objectId"]:
+        return False, "same_dp2_object", {}
+
+    r_a, r_b = obj_a["r_mag"], obj_b["r_mag"]
+    if not (math.isfinite(r_a) and math.isfinite(r_b)):
+        return False, "mag_or_dr_fail", {}
+    if r_a > 23.0 or r_b > 23.0:
+        return False, "mag_or_dr_fail", {}
+    dr = abs(r_a - r_b)
+    if dr > 2.5:
+        return False, "mag_or_dr_fail", {}
+
+    ext_a, ext_b = obj_a["ext"], obj_b["ext"]
+    pt_a = math.isfinite(ext_a) and ext_a < 0.5
+    pt_b = math.isfinite(ext_b) and ext_b < 0.5
+    if not (pt_a or pt_b):
+        return False, "both_extended_galaxies", {}
+    both_point = bool(pt_a and pt_b)
+
+    gi_a = (
+        obj_a["g_mag"] - obj_a["i_mag"]
+        if (math.isfinite(obj_a["g_mag"]) and math.isfinite(obj_a["i_mag"]))
+        else float("nan")
+    )
+    gi_b = (
+        obj_b["g_mag"] - obj_b["i_mag"]
+        if (math.isfinite(obj_b["g_mag"]) and math.isfinite(obj_b["i_mag"]))
+        else float("nan")
+    )
+    d_gi = abs(gi_a - gi_b) if (math.isfinite(gi_a) and math.isfinite(gi_b)) else float("nan")
+    if math.isfinite(d_gi) and d_gi > 0.6:
+        return False, "color_mismatch", {}
+
+    return True, "OK", {
+        "r_a": r_a,
+        "r_b": r_b,
+        "delta_r": dr,
+        "delta_gi": d_gi,
+        "both_point": both_point,
+    }
+
+
 def main() -> int:
     service = get_tap_service()
     OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
@@ -311,34 +363,15 @@ def main() -> int:
     for p in raw_pairs:
         obj_a = _fast_nearest_obj(p["field"], p["ra_a"], p["dec_a"])
         obj_b = _fast_nearest_obj(p["field"], p["ra_b"], p["dec_b"])
-        if obj_a is None or obj_b is None:
+        ok, _, meta = check_dp2_object_pair(obj_a, obj_b, p["sep_arcsec"])
+        if not ok:
             continue
-        if obj_a["objectId"] == obj_b["objectId"]:
-            continue
-
-        r_a, r_b = obj_a["r_mag"], obj_b["r_mag"]
-        if not (math.isfinite(r_a) and math.isfinite(r_b)):
-            continue
-        if r_a > 23.0 or r_b > 23.0:
-            continue
-        dr = abs(r_a - r_b)
-        if dr > 2.5:
-            continue
-
-        ext_a, ext_b = obj_a["ext"], obj_b["ext"]
-        pt_a = math.isfinite(ext_a) and ext_a < 0.5
-        pt_b = math.isfinite(ext_b) and ext_b < 0.5
-        if not (pt_a or pt_b):
-            continue
-        both_point = bool(pt_a and pt_b)
-
-        gi_a = obj_a["g_mag"] - obj_a["i_mag"] if (math.isfinite(obj_a["g_mag"]) and math.isfinite(obj_a["i_mag"])) else float("nan")
-        gi_b = obj_b["g_mag"] - obj_b["i_mag"] if (math.isfinite(obj_b["g_mag"]) and math.isfinite(obj_b["i_mag"])) else float("nan")
-        d_gi = abs(gi_a - gi_b) if (math.isfinite(gi_a) and math.isfinite(gi_b)) else float("nan")
-        if math.isfinite(d_gi) and d_gi > 0.6:
-            continue
-
-        pre_vetted.append((p, obj_a, obj_b, r_a, r_b, dr, ext_a, ext_b, both_point, d_gi))
+        pre_vetted.append((
+            p, obj_a, obj_b,
+            meta["r_a"], meta["r_b"], meta["delta_r"],
+            obj_a["ext"], obj_b["ext"],
+            meta["both_point"], meta["delta_gi"],
+        ))
 
     # Deduplicate by canonical (min(obj_a, obj_b), max(obj_a, obj_b)), keeping highest min_ndia
     dedup_map = {}
