@@ -228,7 +228,10 @@ def measure_lag(t_A: np.ndarray, f_A: np.ndarray,
     Point estimate from the full-data ZDCF; uncertainty from random-subset
     selection (RSS) bootstrap (Peterson et al. 1998): resample each curve
     with replacement (duplicates dropped), re-run ZDCF + peak pick, and take
-    the 16th–84th percentile half-range of the recovered lags.
+    the 16th–84th percentile half-range of the recovered lags (floored at one
+    bin width). The peak's half-max width is NOT used: it measures how slowly
+    the quasar varies, not how well the peak is located. validation_bench.py
+    shows this bootstrap still UNDER-estimates real errors (RMS pull ~5).
 
     If fewer than half the bootstrap realisations find a peak, the lag is
     treated as unconstrained (lag_unc = 999).
@@ -269,7 +272,7 @@ def measure_lag(t_A: np.ndarray, f_A: np.ndarray,
         out["boot_ok"] = len(lags) / n_boot
         if out["boot_ok"] >= 0.5:
             p16, p84 = np.percentile(lags, [16, 84])
-            out["lag_unc"] = float(max((p84 - p16) / 2.0, hw / 2.0, bw))
+            out["lag_unc"] = float(max((p84 - p16) / 2.0, bw))
     else:
         out["lag_unc"] = hw
         out["boot_ok"] = 1.0

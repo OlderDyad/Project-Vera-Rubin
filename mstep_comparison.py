@@ -23,6 +23,7 @@ Reference: Bansal & Huterer 2025, "On the Difficulties with Late-Time
 
 import sqlite3
 import numpy as np
+from science_gate import interpretation_enabled, gated_notice
 from scipy import integrate, special
 from pathlib import Path
 from datetime import datetime, timezone
@@ -56,7 +57,7 @@ WA_DESI = -0.75
 def comoving_Mpc(z, H0=H0_CMB, w0=-1.0, wa=0.0):
     """Comoving distance under flat w0waCDM."""
     def E(zp):
-        f_de = np.exp(3*wa*(zp/(1+zp))) * (1+zp)**(3*(1+w0+wa))
+        f_de = np.exp(-3*wa*(zp/(1+zp))) * (1+zp)**(3*(1+w0+wa))
         return np.sqrt(OM*(1+zp)**3 + OL*f_de)
     result, _ = integrate.quad(lambda zp: 1/E(zp), 0, z)
     return (C_KM_S / H0) * result
@@ -137,10 +138,9 @@ def h0_scenario_desi_w0wa(z_L, z_S=2.0):
          = D_dt(w0waCDM) / D_dt(LCDM)
     
     Under DESI best-fit (w0=-0.827, wa=-0.75):
-    D_dt is ~20% larger at z_L~0.6-0.7, so H0_inferred is ~17% lower.
-    
-    This means: if DESI is right, our lensing measurements at z_L~0.6
-    will give H0 ~ 62-65 even if the true H0 is 70.
+    With the standard CPL term exp(-3*wa*z/(1+z)), D_dt is ~3% SMALLER at
+    z_L~0.6-0.7, so H0_inferred is ~3% HIGHER. (Versions before
+    2026-11-07 inverted the wa sign and claimed a ~-17% shift.)
     """
     D_lcdm = D_dt_Mpc(z_L, z_S, H0_CMB, -1.0, 0.0)
     D_desi  = D_dt_Mpc(z_L, z_S, H0_CMB, W0_DESI, WA_DESI)
@@ -564,10 +564,15 @@ def main():
         print(f"  {label:<35} {chi2_total:>10.3f} {rank:>6}{marker}")
 
     winner = sorted_scenarios[0][0]
+    if not interpretation_enabled():
+        print()
+        gated_notice("Scenario preference")
+        winner = None
     print()
-    print(f"  Current data best explained by: {SCENARIOS[winner][0]}")
-    print()
-    print("  INTERPRETATION:")
+    if winner:
+        print(f"  Current data best explained by: {SCENARIOS[winner][0]}")
+        print()
+        print("  INTERPRETATION:")
 
     if winner == "DESI_w0wa":
         print("  → H0 values are LOW, consistent with DESI w0waCDM bias")
@@ -605,8 +610,8 @@ def main():
     print("║  Mstep z_t=0.15 (testable): Predicts H0~70.5 for z_L<0.15  ║")
     print("║  vs H0~67 for z_L>0.15. Rubin compact lenses will test this.║")
     print("║                                                              ║")
-    print("║  DESI w0waCDM: Predicts growing H0 bias with z_L.           ║")
-    print("║  Our z_L~0.6 lenses are in the peak sensitivity zone.       ║")
+    print("║  DESI w0waCDM: ~+3% H0 bias at z_L~0.6 (CPL sign fixed).    ║")
+    print("║  Inputs are H0-equivalents (delay recovery), not true H0.   ║")
     print("║                                                              ║")
     print("║  The key observable: H0(z_L<0.15) vs H0(z_L>0.15)          ║")
     print("║  → Add Rubin lenses at low z_L to test the sweet spot.      ║")

@@ -18,6 +18,7 @@ import numpy as np
 from scipy import integrate
 from pathlib import Path
 from datetime import datetime, timezone
+from science_gate import interpretation_enabled, gated_notice, bench_line
 
 Path("outputs/diagnostic").mkdir(parents=True, exist_ok=True)
 
@@ -87,9 +88,9 @@ def H0_at_z(z, w0=-1.0, wa=0.0, H0_0=70.0):
     For LCDM: w0=-1, wa=0 → H0(z) = H0_0 (constant).
     For DESI best-fit: w0≈-0.76, wa≈-0.79 (DR2 2025).
     H(z)/H0 = sqrt(OM*(1+z)^3 + OL*f_DE(z))
-    f_DE(z) = exp(3*wa*(z/(1+z))) * (1+z)^(3*(1+w0+wa))
+    f_DE(z) = exp(-3*wa*(z/(1+z))) * (1+z)^(3*(1+w0+wa))   [standard CPL]
     """
-    f_DE = np.exp(3*wa*(z/(1+z))) * (1+z)**(3*(1+w0+wa))
+    f_DE = np.exp(-3*wa*(z/(1+z))) * (1+z)**(3*(1+w0+wa))
     Hz_over_H0 = np.sqrt(OM*(1+z)**3 + OL*f_DE)
     # H0_eff is what you'd infer from a lens at z_L in this cosmology
     # Approximation: H0_eff(z_L) ≈ H0_0 / Hz_over_H0 * H(z_L)
@@ -152,7 +153,7 @@ def load_pipeline_delays(db_path="outputs/survey_v3/survey_results.db"):
         return delays
     conn = sqlite3.connect(db_path)
     rows = conn.execute(
-        "SELECT anchor, lag_days, lag_unc, score, rungs FROM candidates"
+        "SELECT anchor, lag_days, lag_unc, score, rungs FROM candidates ORDER BY score ASC"
     ).fetchall()
     conn.close()
     for anchor, lag, lag_unc, score, rungs in rows:
@@ -251,7 +252,11 @@ def print_posterior(results, H0_comb, sig_comb):
     print(f"  {'References':<24}  |{''.join(ref_line)}")
     print(f"  {'C=CMB D=DESI T=TDCOSMO S=SH0ES':>34}  |")
 
-    # Tension summary
+    # Tension summary (interpretive — gated)
+    if not interpretation_enabled():
+        print()
+        gated_notice("Tension analysis")
+        return
     print()
     print("  Tension analysis:")
     for name, (val, err, era) in H0_REFS.items():
@@ -284,7 +289,7 @@ def print_desi_comparison(results, H0_comb, sig_comb):
     def D_dt_w0wa(z_L, z_S, H0_0=70.0, w0=-1.0, wa=0.0):
         """D_delta_t under w0waCDM cosmology."""
         def E(z):
-            f_DE = np.exp(3*wa*(z/(1+z))) * (1+z)**(3*(1+w0+wa))
+            f_DE = np.exp(-3*wa*(z/(1+z))) * (1+z)**(3*(1+w0+wa))
             return np.sqrt(OM*(1+z)**3 + OL*f_DE)
         def DC(z):
             res, _ = integrate.quad(lambda zp: 1/E(zp), 0, z)
@@ -318,25 +323,13 @@ def print_desi_comparison(results, H0_comb, sig_comb):
               f" {H0_desi:>14.1f}±{r['H0_uncertainty']:.1f} {shift:>+7.1f}")
 
     print()
-    print("  Interpretation:")
-    print("  The ~10-11 km/s/Mpc shift is physically correct, not a bug.")
-    print("  DESI w0waCDM increases D_delta_t by ~20% at z_L≈0.6, so lenses")
-    print("  analyzed under LCDM give H0 values ~17% lower than the true H0.")
-    print("  This is a potential explanation for low lensing H0 measurements.")
-    print("  Current uncertainty (±9 km/s/Mpc) ≈ shift — not yet discriminable.")
-    print("  With Rubin (±0.2 km/s/Mpc), this becomes a definitive DESI test.")
-    print()
-    print("  Redshift leverage:")
-    print("  ┌─────────────────────────────────────────────────────┐")
-    print("  │  z_L ≈ 0.0  ← SH0ES / local distance ladder        │")
-    print("  │  z_L ≈ 0.3  ← typical TDCOSMO galaxy lenses        │")
-    print("  │  z_L ≈ 0.6  ← OUR CLUSTER LENSES ← unique window   │")
-    print("  │  z_L ≈ 1.1  ← CMB / early universe                 │")
-    print("  └─────────────────────────────────────────────────────┘")
-    print("  Our z_L ≈ 0.6 lenses sit in a redshift range with few")
-    print("  existing time-delay measurements, making them valuable")
-    print("  for H0(z) mapping even at current precision.")
-    print("  Key: DESI model bias is the SIGNAL we aim to measure with Rubin.")
+    print("  Interpretation (corrected 2026-11-07):")
+    print("  With the standard CPL dark-energy term, exp(-3·wa·z/(1+z)),")
+    print("  DESI DR2 w0waCDM gives D_Δt ~3% SMALLER than ΛCDM at these")
+    print("  redshifts, so a ΛCDM analysis would bias H0 by ~+3%")
+    print("  (≈ +2 km/s/Mpc) — far below current delay errors.")
+    print("  Earlier versions had the wa sign inverted, which produced a")
+    print("  spurious ~-17% shift. The H0 column is an H0-equivalent.")
 
 # ══════════════════════════════════════════════════════════════════════
 # MODULE 4: SENSITIVITY ANALYSIS
@@ -440,7 +433,7 @@ def save_comparison_plot(results, H0_comb, sig_comb):
 
     def _DC(z, w0=-1.0, wa=0.0):
         def E(zp):
-            f = np.exp(3*wa*(zp/(1+zp))) * (1+zp)**(3*(1+w0+wa))
+            f = np.exp(-3*wa*(zp/(1+zp))) * (1+zp)**(3*(1+w0+wa))
             return np.sqrt(OM*(1+zp)**3 + OL*f)
         r, _ = integrate.quad(lambda zp: 1/E(zp), 0, z)
         return (C_KM_S/H0_FIDUCIAL) * r
@@ -542,10 +535,13 @@ def main():
 
     # Module 1: H0 estimates
     print()
-    print("  MODULE 1: H0 ESTIMATOR (Scaling Method)")
+    print("  MODULE 1: DELAY-RECOVERY TEST (scaling method)")
     print("  " + "─"*58)
-    print(f"  Method: H0 = H0_ref × (Δt_published / Δt_measured)")
-    print(f"  Physics: H0 ∝ 1/Δt for fixed lens mass model")
+    print("  R = Δt_measured / Δt_published   (R = 1: delay recovered)")
+    print("  H0-equivalent = H0_ref / R is NOT an independent H0: it reuses")
+    print("  the published lens model, so any departure from H0_ref = 70")
+    print("  is delay-measurement error, not cosmology.")
+    print(f"  {bench_line()}")
     print()
 
     results = []
@@ -571,39 +567,47 @@ def main():
         print(f"    Published Δt:    {catalog['published_delay_d']:.0f}d")
         print(f"    ZDCF plateau:    {dt_meas:.1f}d ± {r['delay_err_d']:.0f}d"
               f"  ({resid_pct:+.1f}% from published)")
+        _R = dt_meas / catalog["published_delay_d"]
+        print(f"    Recovery ratio:  R = {_R:.3f} ± {r['delay_err_d'] / catalog['published_delay_d']:.3f}")
         if r["delay_uncertain"]:
             print(f"    ⚠ DELAY UNCONSTRAINED: ±{r['delay_err_d']/dt_meas*100:.0f}% "
-                  f"> {MAX_FRAC_LAG_UNC*100:.0f}% — excluded from combined H0")
+                  f"> {MAX_FRAC_LAG_UNC*100:.0f}% — excluded from combination")
         print(f"    D_Δt (H0=70):    {r['D_delta_t_Mpc']:.0f} Mpc")
-        print(f"    H0:              {r['H0_estimate']:.1f} ± {r['H0_uncertainty']:.1f} km/s/Mpc")
+        print(f"    H0-equivalent:   {r['H0_estimate']:.1f} ± {r['H0_uncertainty']:.1f} km/s/Mpc")
         print(f"    Stat / Sys:      ±{r['frac_stat_pct']:.0f}% / ±{r['frac_sys_pct']:.0f}%")
         print()
 
     usable = [r for r in results if not r["delay_uncertain"]]
     if usable:
         H0_comb, sig_comb = combined_posterior(usable)
-        print(f"  ► COMBINED H0 = {H0_comb:.1f} ± {sig_comb:.1f} km/s/Mpc  "
+        print(f"  ► COMBINED H0-equivalent = {H0_comb:.1f} ± {sig_comb:.1f} km/s/Mpc  "
               f"({len(usable)} of {len(results)} lenses — delay-precision cut "
               f"{MAX_FRAC_LAG_UNC*100:.0f}%)")
     else:
         H0_comb, sig_comb = combined_posterior(results)
-        print(f"  ► COMBINED H0 = {H0_comb:.1f} ± {sig_comb:.1f} km/s/Mpc  "
+        print(f"  ► COMBINED H0-equivalent = {H0_comb:.1f} ± {sig_comb:.1f} km/s/Mpc  "
               f"({len(results)} lenses — NONE pass the delay-precision cut; indicative only)")
     n_used = len(usable) if usable else len(results)
-    print(f"  ► Consistent with full H0 range within uncertainties")
-    print(f"  ► Cannot yet discriminate CMB vs SH0ES — expected with 2 lenses")
+    print("  ► Not comparable to Planck/SH0ES — see the note above.")
 
-    # Comparison table
-    print()
-    print(f"  {'Measurement':<26} {'H0':>6} {'±':>2} {'σ(H0)':>6}  {'bar (60-80)':}")
-    print(f"  {'─'*26} {'─'*6} {'─'*2} {'─'*6}  {'─'*22}")
-    all_pts = list(H0_REFS.items()) + [("THIS WORK", (H0_comb, sig_comb, "ours"))]
-    for name, tup in all_pts:
-        val, err = tup[0], tup[1]
-        bar_len = max(1, int((val-60)/20*22))
-        bar = "█"*bar_len
-        mark = " ◄" if "THIS" in name else ""
-        print(f"  {name:<26} {val:6.1f} ±  {err:5.1f}  {bar}{mark}")
+    if interpretation_enabled():
+        print(f"  ► Consistent with full H0 range within uncertainties")
+        print(f"  ► Cannot yet discriminate CMB vs SH0ES — expected with 2 lenses")
+
+        # Comparison table
+        print()
+        print(f"  {'Measurement':<26} {'H0':>6} {'±':>2} {'σ(H0)':>6}  {'bar (60-80)':}")
+        print(f"  {'─'*26} {'─'*6} {'─'*2} {'─'*6}  {'─'*22}")
+        all_pts = list(H0_REFS.items()) + [("THIS WORK", (H0_comb, sig_comb, "ours"))]
+        for name, tup in all_pts:
+            val, err = tup[0], tup[1]
+            bar_len = max(1, int((val-60)/20*22))
+            bar = "█"*bar_len
+            mark = " ◄" if "THIS" in name else ""
+            print(f"  {name:<26} {val:6.1f} ±  {err:5.1f}  {bar}{mark}")
+    else:
+        print()
+        gated_notice("H0 reference comparison")
 
     # Save to DB
     save_h0_results(results)
@@ -618,11 +622,10 @@ def main():
     print()
     print("╔══════════════════════════════════════════════════════════════╗")
     print("║  SUMMARY                                                     ║")
-    print(f"║  H0 = {H0_comb:.1f} ± {sig_comb:.1f} km/s/Mpc  ({n_used} cluster lens{'es' if n_used != 1 else ''})        ║")
-    print("║  Consistent with CMB and SH0ES within current precision     ║")
-    print("║  Dominant uncertainty: cluster mass model (~15-20%)         ║")
-    print("║  Path forward: Rubin galaxy lenses → ±0.2 km/s/Mpc        ║")
-    print("║  Unique value: z_L≈0.6 window for DESI H0(z) comparison    ║")
+    print(f"║  H0-equivalent = {H0_comb:.1f} ± {sig_comb:.1f}  ({n_used} lens{'es' if n_used != 1 else ''}) — delay-recovery test")
+    print("║  NOT an independent H0 (reuses published lens models)")
+    print(f"║  {bench_line()}")
+    print("║  Path: validated delays → own lens models → real H0")
     print("╚══════════════════════════════════════════════════════════════╝")
     print()
 
