@@ -40,9 +40,34 @@ logger = logging.getLogger(__name__)
 RSP_TAP_URL     = "https://data.lsst.cloud/api/tap"
 TOKEN_FILE      = Path.home() / ".rsp-tap.token"
 
-DIAOBJECT_TABLE = "dp02_dc2_catalogs.DiaObject"
-FORCEDSOURCE_TABLE = "dp02_dc2_catalogs.ForcedSourceOnDiaObject"
-CCDVISIT_TABLE     = "dp02_dc2_catalogs.CcdVisit"
+DEFAULT_SCHEMA     = os.environ.get("RUBIN_TAP_SCHEMA", "dp2")
+DIAOBJECT_TABLE    = f"{DEFAULT_SCHEMA}.DiaObject"
+FORCEDSOURCE_TABLE = f"{DEFAULT_SCHEMA}.ForcedSourceOnDiaObject"
+CCDVISIT_TABLE     = f"{DEFAULT_SCHEMA}.CcdVisit"
+
+SCHEMA_CONFIG = {
+    "dp02_dc2_catalogs": {
+        "dec_col": "decl",
+        "visit_table": "CcdVisit",
+        "visit_key": "ccdVisitId",
+        "flux_col": "psfFlux",
+        "flux_err_col": "psfFluxErr",
+    },
+    "dp1": {
+        "dec_col": "dec",
+        "visit_table": "Visit",
+        "visit_key": "visit",
+        "flux_col": "psfFlux",
+        "flux_err_col": "psfFluxErr",
+    },
+    "dp2": {
+        "dec_col": "dec",
+        "visit_table": "Visit",
+        "visit_key": "visit",
+        "flux_col": "psfFlux",
+        "flux_err_col": "psfFluxErr",
+    },
+}
 
 BAND_TO_FID = {"u": 0, "g": 1, "r": 2, "i": 3, "z": 4, "y": 5}
 FID_TO_BAND = {v: k for k, v in BAND_TO_FID.items()}
@@ -94,6 +119,7 @@ def fetch_objects_tap(
     min_nobs: int = 30,
     max_results: int = 8,
     timeout: int = 30,
+    schema: Optional[str] = None,
 ) -> list:
     """
     Find DiaObjects near a sky position, sorted by observation count descending.
@@ -102,20 +128,23 @@ def fetch_objects_tap(
     Returns list of dicts with keys: oid, meanra, meandec, ndet
     (same keys as ALeRCE response for compatibility with rubin_survey_v3.py)
 
-    NOTE: DP0.2 DiaObject table uses 'ra' and 'decl' (not 'dec').
+    Supports dp02_dc2_catalogs (uses 'decl'), dp1, and dp2 (use 'dec').
     """
     service = get_tap_service()
     radius_deg = radius_arcsec / 3600.0
+    sch = schema or DEFAULT_SCHEMA
+    cfg = SCHEMA_CONFIG.get(sch, SCHEMA_CONFIG["dp2"])
+    dec_col = cfg["dec_col"]
 
     adql = f"""
         SELECT
             diaObjectId   AS oid,
             ra            AS meanra,
-            decl          AS meandec,
+            {dec_col}     AS meandec,
             nDiaSources   AS ndet
-        FROM {DIAOBJECT_TABLE}
+        FROM {sch}.DiaObject
         WHERE CONTAINS(
-            POINT('ICRS', ra, decl),
+            POINT('ICRS', ra, {dec_col}),
             CIRCLE('ICRS', {ra}, {dec}, {radius_deg})
         ) = 1
         AND nDiaSources >= {min_nobs}
@@ -145,33 +174,39 @@ def fetch_lc_tap(
     dia_object_id,
     bands: Optional[list] = None,
     timeout: int = 30,
+    schema: Optional[str] = None,
 ) -> pd.DataFrame:
     """
-    Fetch the difference-image light curve for a DiaObject.
+    Fetch the forced-photometry light curve for a DiaObject.
     Drop-in replacement for ALeRCE /objects/{oid}/lightcurve endpoint.
 
     Returns DataFrame with columns:
         mjd, mag, mag_err, flux, flux_err, band
 
-    NOTE: DP0.2 DiaSource uses 'midPointMjdTai' for time,
-          'psfFlux' / 'psfFluxErr' in nanoJanskys.
+    Supports dp02_dc2_catalogs, dp1, and dp2.
     """
     service = get_tap_service()
+    sch = schema or DEFAULT_SCHEMA
+    cfg = SCHEMA_CONFIG.get(sch, SCHEMA_CONFIG["dp2"])
+    visit_table = cfg["visit_table"]
+    visit_key = cfg["visit_key"]
+    flux_col = cfg["flux_col"]
+    flux_err_col = cfg["flux_err_col"]
 
     band_filter = ""
     if bands:
         band_list = ", ".join(f"'{b}'" for b in bands)
-        band_filter = f"AND band IN ({band_list})"
+        band_filter = f"AND fsodo.band IN ({band_list})"
 
     adql = f"""
         SELECT
-            cv.expMidptMJD       AS mjd,
-            fsodo.psfFlux        AS flux_njy,
-            fsodo.psfFluxErr     AS flux_njy_err,
+            cv.expMidptMJD          AS mjd,
+            fsodo.{flux_col}        AS flux_njy,
+            fsodo.{flux_err_col}    AS flux_njy_err,
             fsodo.band
-        FROM dp02_dc2_catalogs.ForcedSourceOnDiaObject AS fsodo
-        JOIN dp02_dc2_catalogs.CcdVisit AS cv
-            ON cv.ccdVisitId = fsodo.ccdVisitId
+        FROM {sch}.ForcedSourceOnDiaObject AS fsodo
+        JOIN {sch}.{visit_table} AS cv
+            ON cv.{visit_key} = fsodo.{visit_key}
         WHERE fsodo.diaObjectId = {dia_object_id}
         {band_filter}
         ORDER BY cv.expMidptMJD
@@ -254,6 +289,7 @@ def test_connection():
     token_found = TOKEN_FILE.exists() and bool(TOKEN_FILE.read_text().strip())
     print(f"Token found: {token_found}")
     print(f"TAP URL: {RSP_TAP_URL}")
+    print(f"Default schema: {DEFAULT_SCHEMA}")
     print()
 
     service = get_tap_service()
@@ -265,10 +301,16 @@ def test_connection():
     print(f"Schemas: {schemas}")
     print()
 
-    # Cone search near DC2 centre (RA=61.86, Dec=-35.79)
-    print("Cone search: DC2 centre, 5-arcmin radius, nDiaSources >= 50 ...")
-    objs = fetch_objects_tap(ra=61.86, dec=-35.79,
-                              radius_arcsec=300, min_nobs=50, max_results=5)
+    if DEFAULT_SCHEMA == "dp02_dc2_catalogs":
+        test_ra, test_dec, min_nobs = 61.86, -35.79, 50
+        field_label = "DC2 centre"
+    else:
+        test_ra, test_dec, min_nobs = 53.125, -28.1, 20
+        field_label = "ECDFS centre"
+
+    print(f"Cone search: {field_label} ({DEFAULT_SCHEMA}), 5-arcmin radius, nDiaSources >= {min_nobs} ...")
+    objs = fetch_objects_tap(ra=test_ra, dec=test_dec,
+                              radius_arcsec=300, min_nobs=min_nobs, max_results=5)
     print(f"Found {len(objs)} DiaObjects:")
     for o in objs:
         print(f"  oid={o['oid']}  ra={o['meanra']:.4f}"
@@ -284,7 +326,7 @@ def test_connection():
             print(f"  band counts (int fid): {bands}")
             print(f"  MJD range: {lc['mjd'].min():.1f} – {lc['mjd'].max():.1f}")
 
-    print("\n✓ Connection test complete — Rubin DP0.2 is live.")
+    print(f"\n✓ Connection test complete — Rubin {DEFAULT_SCHEMA} is live.")
 
 
 if __name__ == "__main__":

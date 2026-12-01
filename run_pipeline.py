@@ -70,6 +70,13 @@ MODULES = {
 
 # ── Utilities ──────────────────────────────────────────────────────────────────
 
+try:
+    from science_gate import bench_line
+except Exception:
+    def bench_line():
+        return "Validation bench: status unavailable"
+
+
 def header(title):
     width = 62
     print()
@@ -198,6 +205,7 @@ def print_consolidated_summary(before, after, results):
 
     print()
     print("  CURRENT SCIENCE STATE:")
+    print(f"  {bench_line()}")
     if conn:
         try:
             rows = conn.execute("""
@@ -228,7 +236,7 @@ def print_consolidated_summary(before, after, results):
                 """).fetchall()]
             if h0_rows:
                 print()
-                print(f"  H0 estimates:")
+                print(f"  H0-equivalents (delay-recovery test — not independent H0):")
                 print(f"  {'Lens':<20} {'z_L':>6} {'H0':>8} {'±':>6}")
                 print(f"  {'─'*20} {'─'*6} {'─'*8} {'─'*6}")
                 for lens, h0, err, zl, unc in h0_rows:
@@ -254,9 +262,8 @@ def print_consolidated_summary(before, after, results):
             """).fetchone()
             if mstep:
                 print()
-                print(f"  Best-fit cosmological scenario: {mstep[0]}")
-                print(f"  (N=2 lenses — insufficient to discriminate; "
-                      f"awaiting Rubin detections)")
+                print(f"  Lowest-χ² scenario: {mstep[0]}  "
+                      f"(bookkeeping only — not a result)")
         except Exception:
             pass
 
@@ -294,10 +301,10 @@ def print_consolidated_summary(before, after, results):
     # Next milestone
     print()
     print("  NEXT SCIENCE MILESTONE:")
-    print("    First new lens discovery — unknown system, not in")
-    print("    CASTLES/SIMBAD/NED, found by ZDCF variability alone.")
-    print("    That is the publishable result (AAS rejected recovery")
-    print("    of known delays; new discovery clears the bar).")
+    print("    1. Methods: recover published delays with honest errors")
+    print("       on dense light curves (python validation_bench.py).")
+    print("    2. Discovery: Rubin alert-pair candidates + Gaia/imaging")
+    print("       cross-checks, then spectroscopic confirmation.")
     print()
     print(f"  Run completed: "
           f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
@@ -401,6 +408,11 @@ Override any mode setting with explicit flags:
             
     else:
         ok("Survey skipped (--analysis-only)")
+
+    # ── Module 1b: Validation bench (known delays, ZTF DR light curves) ──
+    if run_analysis:
+        results["Validation bench"] = run_module(
+            "validation_bench.py", label="Validation Bench")
 
     # ── Module 2: H0 Pipeline ────────────────────────────────────────────────
     if run_analysis:

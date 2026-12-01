@@ -168,10 +168,10 @@ def doppler_boost(ra_deg, dec_deg, alpha=AGN_SPECTRAL_INDEX):
     flux_boost = 1 + (3 + alpha) * beta * cos_theta
 
     # Number count boost: N+/N- (Ellis & Baldwin 1984)
-    # For source count slope x: dN/dS ∝ S^{-x-1}
-    # Expected kinematic dipole amplitude = (2 + alpha - x) * beta
+    # For integral source count slope x: N(>S) ∝ S^{-x}
+    # Expected kinematic dipole amplitude = [2 + x*(1 + alpha)] * beta
     x_slope    = 1.0
-    count_boost = 1 + (2 + alpha - x_slope) * beta * cos_theta
+    count_boost = 1 + (2 + x_slope * (1 + alpha)) * beta * cos_theta
 
     # Variability boost: time dilation causes faster apparent variability
     # fractional change ≈ (3+alpha)*beta*cos(theta)
@@ -205,6 +205,8 @@ def D_dt_Mpc(z_L, z_S, H0=H0_FIDUCIAL):
 def h0_from_delay(measured_d, published_d, H0_ref=H0_FIDUCIAL,
                    plateau_err_d=100.0, sys_pct=15.0):
     """H0 = H0_ref × (Δt_pub / Δt_meas), scaling method."""
+    if published_d is None or not measured_d:
+        return None, None
     H0_est = H0_ref * (published_d / measured_d)
     frac   = np.sqrt((plateau_err_d/measured_d)**2 + (sys_pct/100)**2)
     return round(H0_est, 2), round(H0_est*frac, 2)
@@ -255,7 +257,8 @@ CREATE TABLE IF NOT EXISTS anisotropy_detections (
 def get_conn(db_path=DB_PATH):
     if not Path(db_path).exists():
         return None
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(SCHEMA)
     conn.commit()
     return conn
@@ -389,6 +392,8 @@ def module_a_h0_map(conn):
     print("  │  Signal: H0(toward dipole) ≠ H0(away from dipole)     │")
     print("  │  Ref: Migkas et al. 2021 (X-ray cluster anisotropy)   │")
     print("  └─────────────────────────────────────────────────────────┘")
+    print("  NOTE: H0 values here are scaling-method H0-equivalents")
+    print("  (delay-recovery tests), not independent H0. Bookkeeping only.")
 
     rows = conn.execute("""
         SELECT lens, l_deg, b_deg, sky_bin_l, sky_bin_b,

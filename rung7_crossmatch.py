@@ -23,6 +23,7 @@ Standalone:
     python rung7_crossmatch.py  # runs on all unclassified candidates in DB
 """
 
+import math
 import sqlite3
 import time
 import logging
@@ -74,23 +75,21 @@ def separation_penalty(sep_arcsec: float) -> float:
 
 # ── SIMBAD query ──────────────────────────────────────────────────────────────
 
-def query_simbad_cone(ra: float, dec: float, radius_arcsec: float = 5.0) -> list:
+def _query_simbad_cone_checked(ra: float, dec: float, radius_arcsec: float = 5.0) -> tuple[list, bool]:
     """
     Query SIMBAD for objects within radius_arcsec of (ra, dec).
-    Returns list of dicts with keys: id, type, redshift, ra, dec
+    Returns (rows, ok) where ok=False indicates a network/HTTP error.
     """
-    url = "https://simbad.u-strasbg.fr/simbad/sim-tap/sync"
+    url = "https://simbad.harvard.edu/simbad/sim-tap/sync"
     radius_deg = radius_arcsec / 3600.0
     adql = f"""
-        SELECT TOP 5
-            main_id, otype, z_value, ra, dec
+        SELECT TOP 10
+            main_id, otype, rvz_redshift, ra, dec
         FROM basic
         WHERE CONTAINS(
             POINT('ICRS', ra, dec),
             CIRCLE('ICRS', {ra}, {dec}, {radius_deg})
         ) = 1
-        ORDER BY DISTANCE(POINT('ICRS', ra, dec),
-                          POINT('ICRS', {ra}, {dec}))
     """
     try:
         r = requests.post(url,
@@ -101,19 +100,31 @@ def query_simbad_cone(ra: float, dec: float, radius_arcsec: float = 5.0) -> list
         data = r.json()
         rows = []
         cols = [c["name"] for c in data.get("metadata", [])]
+        cos_d = max(math.cos(math.radians(dec)), 0.1)
         for row in data.get("data", []):
             d = dict(zip(cols, row))
+            r_ra, r_dec = d.get("ra"), d.get("dec")
+            dist = (math.hypot((float(r_ra) - ra) * cos_d, float(r_dec) - dec)
+                    if r_ra is not None and r_dec is not None else 999.0)
             rows.append({
                 "id":       d.get("main_id", ""),
                 "type":     d.get("otype", ""),
-                "redshift": d.get("z_value"),
-                "ra":       d.get("ra"),
-                "dec":      d.get("dec"),
+                "redshift": d.get("rvz_redshift"),
+                "ra":       r_ra,
+                "dec":      r_dec,
+                "_dist":    dist,
             })
-        return rows
+        rows.sort(key=lambda x: x["_dist"])
+        return rows[:5], True
     except Exception as e:
         logger.warning(f"SIMBAD query failed for ({ra:.4f},{dec:.4f}): {e}")
-        return []
+        return [], False
+
+
+def query_simbad_cone(ra: float, dec: float, radius_arcsec: float = 5.0) -> list:
+    """Backward-compatible wrapper returning only the SIMBAD match list."""
+    rows, _ = _query_simbad_cone_checked(ra, dec, radius_arcsec=radius_arcsec)
+    return rows
 
 # ── Classification logic ───────────────────────────────────────────────────────
 
@@ -170,9 +181,15 @@ def classify_pair(ra1, dec1, ra2, dec2, pair_id, sep_arcsec,
 
     # ── Step 3: SIMBAD cross-match ────────────────────────────────────────────
     time.sleep(0.3)  # rate limit
-    hits_a = query_simbad_cone(ra1, dec1, radius_arcsec=5.0)
+    hits_a, ok_a = _query_simbad_cone_checked(ra1, dec1, radius_arcsec=5.0)
     time.sleep(0.3)
-    hits_b = query_simbad_cone(ra2, dec2, radius_arcsec=5.0)
+    hits_b, ok_b = _query_simbad_cone_checked(ra2, dec2, radius_arcsec=5.0)
+
+    if not ok_a or not ok_b:
+        return Rung7Result(
+            pair_id, "AMBIGUOUS", "LOW",
+            "SIMBAD TAP query failed — retry later",
+            hits_a, hits_b, None, None, penalty)
 
     z_a = hits_a[0]["redshift"] if hits_a else None
     z_b = hits_b[0]["redshift"] if hits_b else None
@@ -244,9 +261,12 @@ def run_rung7_on_db(verbose=True):
             pass  # column already exists
     catalog.commit()
 
-    # Get candidates needing Rung 7
-    rows = survey.execute("""
-        SELECT pair_id, anchor, ra, dec, sep,
+    # Get candidates needing Rung 7 (use actual ra_b, dec_b when present)
+    cand_cols = {r[1] for r in survey.execute("PRAGMA table_info(candidates)").fetchall()}
+    has_b_coords = ("ra_b" in cand_cols and "dec_b" in cand_cols)
+    select_b = "ra_b, dec_b" if has_b_coords else "NULL AS ra_b, NULL AS dec_b"
+    rows = survey.execute(f"""
+        SELECT pair_id, anchor, ra, dec, {select_b}, sep,
                r1_pass, r2_pass, r3_pass, r4_pass, r5_pass, r6_pass,
                score
         FROM candidates
@@ -266,13 +286,15 @@ def run_rung7_on_db(verbose=True):
     ambiguous   = []
 
     for row in rows:
-        (pair_id, anchor, ra, dec, sep,
+        (pair_id, anchor, ra, dec, ra_b, dec_b, sep,
          r1, r2, r3, r4, r5, r6, score) = row
 
-        # Estimate second source coords (approximate — use sep/2 offset)
-        # In production, use actual ZTF pair coordinates from pair_id
-        ra2  = ra  + (sep / 3600.0) * 0.7   # rough offset
-        dec2 = dec + (sep / 3600.0) * 0.7
+        if ra_b is not None and dec_b is not None:
+            ra2, dec2 = float(ra_b), float(dec_b)
+        else:
+            cos_d = max(math.cos(math.radians(dec)), 0.1)
+            ra2   = ra  + (sep / 3600.0) * 0.7 / cos_d
+            dec2  = dec + (sep / 3600.0) * 0.7
 
         result = classify_pair(ra, dec, ra2, dec2, pair_id, sep, anchor)
 

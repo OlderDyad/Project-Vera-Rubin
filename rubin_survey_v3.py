@@ -32,6 +32,25 @@ from scipy.ndimage import uniform_filter1d
 from lc_utils import quality_check, zdcf, best_lag_from_zdcf, prep_lc, measure_lag
 from rubin_settings_patch import SETTINGS_ZTF, SETTINGS_RUBIN
 
+try:
+    from rubin_tap_adapter import fetch_objects_tap, fetch_lc_tap
+    HAS_RUBIN_TAP = True
+except Exception:
+    HAS_RUBIN_TAP = False
+
+try:
+    from astropy.coordinates import Angle, SkyCoord
+    from antares_client.search import cone_search as antares_cone_search, get_by_id as antares_get_by_id
+    HAS_ANTARES = True
+except Exception:
+    HAS_ANTARES = False
+
+# ZTF seeing is ~2", so two ZTF objects closer than ~3" are one blended source.
+# This floor applies to ZTF/ALeRCE-sourced pairs; Rubin TAP / ANTARES LSST pairs
+# use SETTINGS["min_sep"] (0.1").
+ZTF_MIN_SEP_ARCSEC = 3.0
+SETTINGS_NAME = "default"   # set from --settings; passed to each worker
+
 # ══════════════════════════════════════════════════════════════════════════════
 # CONFIGURATION
 # ══════════════════════════════════════════════════════════════════════════════
@@ -131,6 +150,9 @@ CREATE TABLE IF NOT EXISTS candidates (
     anchor    TEXT,
     ra        REAL,
     dec       REAL,
+    ra_b      REAL,
+    dec_b     REAL,
+    data_source TEXT,
     sep       REAL,
     lag_days  REAL,
     lag_unc   REAL,
@@ -151,6 +173,11 @@ def open_db(path=DB_PATH):
     conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(DB_SCHEMA)
+    for col, typ in (("ra_b", "REAL"), ("dec_b", "REAL"), ("data_source", "TEXT")):
+        try:
+            conn.execute(f"ALTER TABLE candidates ADD COLUMN {col} {typ}")
+        except Exception:
+            pass
     conn.commit()
     return conn
 
@@ -166,7 +193,10 @@ def get_processed_ids(db_path=DB_PATH):
 # DATA FETCHING
 # ══════════════════════════════════════════════════════════════════════════════
 
-def fetch_objects(ra, dec, radius):
+LSST_BAND_TO_FID = {"u": 0, "g": 1, "r": 2, "i": 3, "z": 4, "y": 5}
+
+
+def fetch_objects_alerce(ra, dec, radius):
     try:
         r = requests.get(
             "https://api.alerce.online/ztf/v1/objects",
@@ -184,7 +214,7 @@ def fetch_objects(ra, dec, radius):
         return []
 
 
-def fetch_lc(oid):
+def fetch_lc_alerce(oid):
     try:
         r = requests.get(
             f"https://api.alerce.online/ztf/v1/objects/{oid}/lightcurve",
@@ -205,6 +235,69 @@ def fetch_lc(oid):
         return None
 
 
+def _locus_to_lc(locus, lsst_only=True):
+    """Convert an ANTARES locus timeseries into the pipeline light-curve DataFrame."""
+    try:
+        ts = locus.timeseries.to_pandas()
+        if ts.empty:
+            return None
+        if lsst_only and "ant_survey" in ts.columns:
+            ts = ts[ts["ant_survey"] == 4]
+        if len(ts) < SETTINGS["min_det"]:
+            return None
+        if not all(c in ts.columns for c in ["ant_mjd", "ant_mag", "ant_magerr"]):
+            return None
+        df = ts[["ant_mjd", "ant_mag", "ant_magerr"]].copy()
+        df.columns = ["mjd", "mag", "mag_err"]
+        if "ant_passband" in ts.columns:
+            df["band"] = ts["ant_passband"].map(LSST_BAND_TO_FID).fillna(-1).astype(int)
+        else:
+            df["band"] = 2
+        df = df.dropna(subset=["mjd", "mag", "mag_err"])
+        if len(df) < SETTINGS["min_det"]:
+            return None
+        df["flux"]     = 10**(-0.4*(df["mag"]-25.0))
+        df["flux_err"] = df["flux"]*df["mag_err"]*0.4*np.log(10)
+        return df.sort_values("mjd").reset_index(drop=True)
+    except Exception:
+        return None
+
+
+def fetch_objects_antares(ra, dec, radius, lsst_only=True):
+    """Query ANTARES cone_search and return (objects, preloaded_lcs)."""
+    if not HAS_ANTARES:
+        return [], {}
+    try:
+        center = SkyCoord(ra=ra, dec=dec, unit="deg")
+        loci = list(antares_cone_search(center, Angle(radius / 3600.0, unit="deg")))
+        objs, lcs = [], {}
+        for locus in loci:
+            lc = _locus_to_lc(locus, lsst_only=lsst_only)
+            if lc is None:
+                continue
+            objs.append({
+                "oid":     locus.locus_id,
+                "meanra":  float(locus.ra),
+                "meandec": float(locus.dec),
+                "ndet":    len(lc),
+            })
+            lcs[locus.locus_id] = lc
+        objs.sort(key=lambda o: o["ndet"], reverse=True)
+        objs = objs[:SETTINGS["max_obj"]]
+        lcs = {o["oid"]: lcs[o["oid"]] for o in objs}
+        return objs, lcs
+    except Exception:
+        return [], {}
+
+
+def fetch_objects(ra, dec, radius):
+    return fetch_objects_alerce(ra, dec, radius)
+
+
+def fetch_lc(oid):
+    return fetch_lc_alerce(oid)
+
+
 def ang_sep(ra1, dec1, ra2, dec2):
     cos_dec = math.cos(math.radians((dec1+dec2)/2))
     return math.sqrt(((ra1-ra2)*cos_dec*3600)**2 + ((dec1-dec2)*3600)**2)
@@ -213,6 +306,46 @@ def ang_sep(ra1, dec1, ra2, dec2):
 # ══════════════════════════════════════════════════════════════════════════════
 # FULL 6-RUNG SCORING LADDER
 # ══════════════════════════════════════════════════════════════════════════════
+
+def _nearest_dist(grid: np.ndarray, t_sorted: np.ndarray) -> np.ndarray:
+    """Distance from each grid point to the nearest sample in sorted array t_sorted."""
+    idx = np.searchsorted(t_sorted, grid)
+    d = np.full(len(grid), np.inf)
+    has_right = idx < len(t_sorted)
+    d[has_right] = np.minimum(d[has_right], np.abs(t_sorted[idx[has_right]] - grid[has_right]))
+    has_left = idx > 0
+    d[has_left] = np.minimum(d[has_left], np.abs(grid[has_left] - t_sorted[idx[has_left] - 1]))
+    return d
+
+
+def _gap_safe_interp(t_a: np.ndarray, y_a: np.ndarray,
+                     t_b: np.ndarray, y_b: np.ndarray,
+                     lag_shift: float, step_days: float,
+                     max_half_gap: float = 15.0):
+    """Interpolate two light curves onto a shared grid without bridging >2*max_half_gap gaps."""
+    if t_a is None or t_b is None or len(t_a) < 5 or len(t_b) < 5:
+        return None
+    oa = np.argsort(t_a)
+    ob = np.argsort(t_b)
+    ta_s, ya_s = t_a[oa], y_a[oa]
+    tb_s, yb_s = t_b[ob] + lag_shift, y_b[ob]
+
+    tmin = max(ta_s[0], tb_s[0])
+    tmax = min(ta_s[-1], tb_s[-1])
+    if tmax - tmin < 45.0:
+        return None
+
+    tg = np.arange(tmin, tmax, step_days)
+    if len(tg) < 15:
+        return None
+
+    mask = (_nearest_dist(tg, ta_s) <= max_half_gap) & (_nearest_dist(tg, tb_s) <= max_half_gap)
+    tg_valid = tg[mask]
+    if len(tg_valid) < 15 or (tg_valid[-1] - tg_valid[0]) < 45.0:
+        return None
+
+    return tg_valid, np.interp(tg_valid, ta_s, ya_s), np.interp(tg_valid, tb_s, yb_s)
+
 
 def score_pair(lc_A, lc_B, oid_A, oid_B, sep_arcsec=None, delay_uncertain=False):
     res = {
@@ -227,17 +360,18 @@ def score_pair(lc_A, lc_B, oid_A, oid_B, sep_arcsec=None, delay_uncertain=False)
     }
     best_lag = 0.0
     lag_shift = 0.0
+    tA = fA = tB = fB = None
 
     # ── Rung 1: ZDCF lag detection ─────────────────────────────────────────
     try:
         tA, fA = prep_lc(lc_A); tB, fB = prep_lc(lc_B)
         lag_rng = SETTINGS["lag_range"]
         _bw     = SETTINGS.get("zdcf_bin", 5.0)
+        _smooth = max(8.0, 4.0 * _bw)
         # Per-bin Pearson ZDCF, positive-peak centroid, RSS bootstrap error.
-        # Bins are floored at 5 d: ZTF alert light curves are too sparse for
-        # finer bins to reach the 11-pair minimum per bin.
+        # Rubin mode uses 2d bins + 8d smoothing; ZTF mode uses 5d bins + 20d smoothing.
         _m = measure_lag(tA, fA, tB, fB, lag_range=lag_rng, bin_days=_bw,
-                         min_bin_days=5.0, n_boot=50, seed=0)
+                         min_bin_days=_bw, smooth_days=_smooth, n_boot=50, seed=0)
         cs, zv, np_ = _m["centers"], _m["zdcf"], _m["n_pairs"]
         best_lag, lag_unc = _m["lag_abs"], _m["lag_unc"]
         lag_shift = _m["lag"]          # signed: shift B by this to align with A
@@ -257,17 +391,35 @@ def score_pair(lc_A, lc_B, oid_A, oid_B, sep_arcsec=None, delay_uncertain=False)
     except Exception as e:
         res["rungs"]["rung1"] = {"passed": False, "score": 0.0, "error": str(e)}
 
-    # ── Rung 2: Flux ratio stability ────────────────────────────────────────
+    # ── Rung 2: Flux ratio stability (per-band, gap-safe) ───────────────────
     try:
-        lB2  = lc_B.copy(); lB2["mjd"] += lag_shift
-        tmin = max(lc_A["mjd"].min(), lB2["mjd"].min())
-        tmax = min(lc_A["mjd"].max(), lB2["mjd"].max())
-        tg   = np.arange(tmin, tmax, 2.0)
-        if len(tg) > 5:
-            fA_ = np.interp(tg, lc_A["mjd"].values, lc_A["flux"].values)
-            fB_ = np.interp(tg, lB2["mjd"].values,  lB2["flux"].values)
-            ratio  = fA_ / (fB_ + 1e-9)
-            cv     = ratio.std() / (ratio.mean() + 1e-9)
+        cvs = []
+        if "band" in lc_A.columns and "band" in lc_B.columns:
+            shared_bands = sorted(set(lc_A["band"].unique()) & set(lc_B["band"].unique()))
+            for b in shared_bands:
+                a_b = lc_A[lc_A["band"] == b]
+                b_b = lc_B[lc_B["band"] == b]
+                if len(a_b) < 10 or len(b_b) < 10:
+                    continue
+                gi = _gap_safe_interp(a_b["mjd"].values, a_b["flux"].values,
+                                      b_b["mjd"].values, b_b["flux"].values,
+                                      lag_shift, step_days=2.0)
+                if gi is None:
+                    continue
+                _, fA_, fB_ = gi
+                ratio = fA_ / (fB_ + 1e-9)
+                cvs.append(float(ratio.std() / (abs(ratio.mean()) + 1e-9)))
+        else:
+            gi = _gap_safe_interp(lc_A["mjd"].values, lc_A["flux"].values,
+                                  lc_B["mjd"].values, lc_B["flux"].values,
+                                  lag_shift, step_days=2.0)
+            if gi is not None:
+                _, fA_, fB_ = gi
+                ratio = fA_ / (fB_ + 1e-9)
+                cvs.append(float(ratio.std() / (abs(ratio.mean()) + 1e-9)))
+
+        if cvs:
+            cv     = float(np.median(cvs))
             passed = cv < THRESHOLDS["flux_cv_max"]
             score  = max(0.0, 1.0 - cv / THRESHOLDS["flux_cv_max"])
         else:
@@ -296,20 +448,17 @@ def score_pair(lc_A, lc_B, oid_A, oid_B, sep_arcsec=None, delay_uncertain=False)
     except Exception as e:
         res["rungs"]["rung3"] = {"passed": False, "score": 0.0, "error": str(e)}
 
-    # ── Rung 4: Fractional variability match ────────────────────────────────
+    # ── Rung 4: Fractional variability match (band-normalized, gap-safe) ────
     try:
-        lB2  = lc_B.copy(); lB2["mjd"] += lag_shift
-        tmin = max(lc_A["mjd"].min(), lB2["mjd"].min())
-        tmax = min(lc_A["mjd"].max(), lB2["mjd"].max())
-        tg   = np.arange(tmin, tmax, 2.0)
-        if len(tg) > 10:
-            fA_ = np.interp(tg, lc_A["mjd"].values, lc_A["flux"].values)
-            fB_ = np.interp(tg, lB2["mjd"].values,  lB2["flux"].values)
-            fAn = (fA_ - fA_.mean()) / (fA_.mean() + 1e-9)
-            fBn = (fB_ - fB_.mean()) / (fB_.mean() + 1e-9)
-            corr, pval = stats.pearsonr(fAn, fBn)
-            passed = corr > THRESHOLDS["frac_var_min_r"] and pval < 0.01
-            score  = max(0.0, float(corr))
+        gi = _gap_safe_interp(tA, fA, tB, fB, lag_shift, step_days=2.0)
+        if gi is not None:
+            _, fA_, fB_ = gi
+            if fA_.std() > 1e-9 and fB_.std() > 1e-9:
+                corr, pval = stats.pearsonr(fA_, fB_)
+                passed = corr > THRESHOLDS["frac_var_min_r"] and pval < 0.01
+                score  = max(0.0, float(corr))
+            else:
+                passed, score, corr, pval = False, 0.0, 0.0, 1.0
         else:
             passed, score, corr, pval = False, 0.0, 0.0, 1.0
         res["rungs"]["rung4"] = {"passed": passed, "score": score,
@@ -317,19 +466,17 @@ def score_pair(lc_A, lc_B, oid_A, oid_B, sep_arcsec=None, delay_uncertain=False)
     except Exception as e:
         res["rungs"]["rung4"] = {"passed": False, "score": 0.0, "error": str(e)}
 
-    # ── Rung 5: Microlensing signature ──────────────────────────────────────
+    # ── Rung 5: Microlensing signature (band-normalized, gap-safe) ──────────
     try:
-        lB2  = lc_B.copy(); lB2["mjd"] += lag_shift
-        tmin = max(lc_A["mjd"].min(), lB2["mjd"].min())
-        tmax = min(lc_A["mjd"].max(), lB2["mjd"].max())
-        tg   = np.arange(tmin, tmax, 3.0)
-        if len(tg) > 10:
-            fA_ = np.interp(tg, lc_A["mjd"].values, lc_A["flux"].values)
-            fB_ = np.interp(tg, lB2["mjd"].values,  lB2["flux"].values)
+        gi = _gap_safe_interp(tA, fA, tB, fB, lag_shift, step_days=3.0)
+        if gi is not None:
+            _, fA_, fB_ = gi
             win    = max(3, int(30/3))
             fAs    = uniform_filter1d(fA_, win)
             fBs    = uniform_filter1d(fB_, win)
-            long_r, _ = stats.pearsonr(fAs, fBs)
+            long_r = 0.0
+            if fAs.std() > 1e-9 and fBs.std() > 1e-9:
+                long_r, _ = stats.pearsonr(fAs, fBs)
             fAr    = fA_ - fAs; fBr = fB_ - fBs
             short_r = 0.0
             if fAr.std() > 1e-9 and fBr.std() > 1e-9:
@@ -395,7 +542,15 @@ def process_seed(task):
     Anisotropy monitor connection is opened ONCE per worker task
     (not once per match) for performance at scale.
     """
-    idx, ra, dec, name, db_path = task
+    idx, ra, dec, name, db_path = task[:5]
+    # Workers are spawned: they re-import this module and never run the
+    # __main__ block, so the --settings choice must travel in the task.
+    global SETTINGS, SETTINGS_NAME
+    if len(task) > 5 and task[5] in ("ztf", "rubin"):
+        SETTINGS_NAME = task[5]
+        SETTINGS = SETTINGS_RUBIN if task[5] == "rubin" else SETTINGS_ZTF
+    else:
+        SETTINGS_NAME = "ztf"
     started = datetime.now(timezone.utc).isoformat()
     report  = {
         "idx": idx, "name": name,
@@ -412,19 +567,54 @@ def process_seed(task):
     # ─────────────────────────────────────────────────────────────────────────
 
     try:
-        objs = fetch_objects(ra, dec, SETTINGS["radius"])
-        if len(objs) < 2:
-            report["status"] = "skipped_low_density"
-            report["finished_at"] = datetime.now(timezone.utc).isoformat()
-            if _aconn:
-                _aconn.close()
-            return report
+        objs, lcs, data_source = [], {}, "alerce_ztf"
 
-        lcs = {}
-        for obj in objs[:SETTINGS["max_obj"]]:
-            lc = fetch_lc(obj["oid"])
-            if lc is not None:
-                lcs[obj["oid"]] = lc
+        if SETTINGS_NAME == "rubin":
+            # 1. Try Rubin Science Platform TAP first
+            if HAS_RUBIN_TAP:
+                try:
+                    tap_objs = fetch_objects_tap(
+                        ra=ra, dec=dec,
+                        radius_arcsec=SETTINGS["radius"],
+                        min_nobs=SETTINGS["min_det"],
+                        max_results=SETTINGS["max_obj"],
+                        timeout=SETTINGS["timeout"],
+                    )
+                    if len(tap_objs) >= 2:
+                        tap_lcs = {}
+                        for obj in tap_objs[:SETTINGS["max_obj"]]:
+                            lc = fetch_lc_tap(int(obj["oid"]), timeout=SETTINGS["timeout"])
+                            if lc is not None and len(lc) >= SETTINGS["min_det"]:
+                                tap_lcs[obj["oid"]] = lc
+                        if len(tap_lcs) >= 2:
+                            objs, lcs, data_source = tap_objs, tap_lcs, "rubin_tap"
+                except Exception:
+                    pass
+
+            # 2. Fall back to ANTARES live LSST alert stream (ant_survey == 4)
+            if len(lcs) < 2 and HAS_ANTARES:
+                ant_objs, ant_lcs = fetch_objects_antares(
+                    ra, dec, SETTINGS["radius"], lsst_only=True
+                )
+                if len(ant_lcs) >= 2:
+                    objs, lcs, data_source = ant_objs, ant_lcs, "antares_lsst"
+
+        # 3. ZTF mode (or fallback if no Rubin/LSST coverage yet at this sky pos)
+        if len(lcs) < 2:
+            objs = fetch_objects_alerce(ra, dec, SETTINGS["radius"])
+            if len(objs) < 2:
+                report["status"] = "skipped_low_density"
+                report["finished_at"] = datetime.now(timezone.utc).isoformat()
+                if _aconn:
+                    _aconn.close()
+                return report
+
+            lcs = {}
+            for obj in objs[:SETTINGS["max_obj"]]:
+                lc = fetch_lc_alerce(obj["oid"])
+                if lc is not None:
+                    lcs[obj["oid"]] = lc
+            data_source = "alerce_ztf"
 
         if len(lcs) < 2:
             report["status"] = "skipped_no_lcs"
@@ -432,6 +622,12 @@ def process_seed(task):
             if _aconn:
                 _aconn.close()
             return report
+
+        is_rubin_source = data_source in ("rubin_tap", "antares_lsst")
+        effective_min_sep = (
+            SETTINGS["min_sep"] if is_rubin_source
+            else max(SETTINGS["min_sep"], ZTF_MIN_SEP_ARCSEC)
+        )
 
         objs_dict = {o["oid"]: o for o in objs}
         oids      = list(lcs.keys())
@@ -444,7 +640,7 @@ def process_seed(task):
                 sep = ang_sep(oA.get("meanra", 0), oA.get("meandec", 0),
                               oB.get("meanra", 0), oB.get("meandec", 0))
 
-                if sep < SETTINGS["min_sep"] or sep > SETTINGS["pair_sep"]:
+                if sep < effective_min_sep or sep > SETTINGS["pair_sep"]:
                     continue
 
                 lc_A, lc_B     = lcs[oid_A], lcs[oid_B]
@@ -470,6 +666,9 @@ def process_seed(task):
                         "anchor":          name,
                         "ra":              oA.get("meanra", ra),
                         "dec":             oA.get("meandec", dec),
+                        "ra_b":            oB.get("meanra"),
+                        "dec_b":           oB.get("meandec"),
+                        "data_source":     data_source,
                         "sep":             sep,
                         "lag_days":        result.get("best_lag"),
                         "lag_unc":         result.get("lag_uncertainty"),
@@ -486,8 +685,8 @@ def process_seed(task):
                     report["matches"].append(match)
 
                     # ── ANISOTROPY MONITOR HOOK ──────────────────────
-                    # Connection already open — just call tag_and_store
-                    if _aconn:
+                    # Only tag well-constrained >= 4-rung detections
+                    if _aconn and (not delay_uncertain) and result["rungs_passed"] >= 4:
                         try:
                             tag_and_store_detection(
                                 _aconn,
@@ -498,10 +697,10 @@ def process_seed(task):
                                 z_S        = 2.0,
                                 sep_arcsec = sep,
                                 measured_delay_d  = abs(result["best_lag"] or 0),
-                                published_delay_d = abs(result["best_lag"] or 0),
+                                published_delay_d = None,
                                 lens_type  = "cluster_quad" if sep > 10
                                              else "galaxy_double",
-                                survey     = "ZTF"
+                                survey     = "Rubin" if is_rubin_source else "ZTF"
                             )
                         except Exception:
                             pass  # non-critical
@@ -540,7 +739,8 @@ def run(seeds, workers, resume):
         conn.close()
         return
 
-    tasks = [(i, s["ra"], s["dec"], s.get("name", f"seed_{i}"), str(DB_PATH))
+    tasks = [(i, s["ra"], s["dec"], s.get("name", f"seed_{i}"), str(DB_PATH),
+              SETTINGS_NAME)
              for i, s in enumerate(seeds)]
 
     print(f"Workers: {workers}  DB: {DB_PATH}")
@@ -574,7 +774,8 @@ def run(seeds, workers, resume):
             for m in res["matches"]:
                 conn.execute("""
                     INSERT OR REPLACE INTO candidates (
-                        pair_id, anchor, ra, dec, sep, lag_days, lag_unc,
+                        pair_id, anchor, ra, dec, ra_b, dec_b, data_source,
+                        sep, lag_days, lag_unc,
                         score, rungs,
                         r1_score, r2_score, r3_score,
                         r4_score, r5_score, r6_score,
@@ -582,13 +783,14 @@ def run(seeds, workers, resume):
                         r4_pass,  r5_pass,  r6_pass,
                         delay_uncertain, possibly_blended, logged_at
                     ) VALUES (
-                        ?,?,?,?,?,?,?,?,?,
+                        ?,?,?,?,?,?,?,?,?,?,
                         ?,?,?,?,?,?,
                         ?,?,?,?,?,?,
-                        ?,?,?
+                        ?,?,?,?,?
                     )
                 """, (
                     m["pair_id"], m["anchor"], m["ra"], m["dec"],
+                    m.get("ra_b"), m.get("dec_b"), m.get("data_source"),
                     m["sep"], m["lag_days"], m["lag_unc"],
                     m["score"], m["rungs"],
                     m["r1_score"], m["r2_score"], m["r3_score"],
@@ -600,8 +802,9 @@ def run(seeds, workers, resume):
                 ))
                 total_matches += 1
 
-            if done_count % 50 == 0:
-                conn.commit()
+            # Commit every result: workers write anisotropy tags to the
+            # same DB and time out if this transaction stays open.
+            conn.commit()
 
             n_matches = len(res["matches"])
             star      = " ★" if n_matches > 0 else ""
@@ -645,8 +848,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     SETTINGS = SETTINGS_RUBIN if args.settings == "rubin" else SETTINGS_ZTF
+    SETTINGS_NAME = args.settings
+    min_sep_desc = (f"{SETTINGS['min_sep']}\" (Rubin TAP/ANTARES LSST; "
+                    f"{ZTF_MIN_SEP_ARCSEC}\" ZTF fallback)"
+                    if args.settings == "rubin"
+                    else f"{max(SETTINGS['min_sep'], ZTF_MIN_SEP_ARCSEC)}\" (ZTF floor)")
     print(f"Settings: {args.settings.upper()}  "
-          f"min_sep={SETTINGS['min_sep']}\"  "
+          f"min_sep={min_sep_desc}  "
           f"zdcf_bin={SETTINGS['zdcf_bin']}d")
 
     seeds = load_seeds(args.seeds)
