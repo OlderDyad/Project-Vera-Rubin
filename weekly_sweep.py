@@ -118,82 +118,130 @@ def _split_pair_ids(pair_id: str) -> tuple[str, str] | None:
     return None
 
 
-def _check_antares_and_dp2(
-    id_a: str | None,
-    id_b: str | None,
-    ra: float,
-    dec: float,
-    lag_days: float,
-) -> tuple[bool, str]:
-    """Check Rule 4 (baseline/overlap) and Rules 1-3 (distinct dp2 Objects & DiaObjects, |dmag|<=3)."""
-    pos_a, pos_b = (ra, dec), None
-    ov_note = "no_split"
+# ══════════════════════════════════════════════════════════════════════════════
+# VETTING RULES  (every rule fails closed: if it can't be checked, the pair is
+# rejected with a reason, never silently passed)
+# ══════════════════════════════════════════════════════════════════════════════
+#
+#   1. Geometry   0.7" ≤ component separation ≤ 5.0"   (galaxy-scale lenses;
+#                 <0.7" = one source split by DIA, >5" = mostly unrelated pairs)
+#   2. Variable   each component has its own dp2.DiaObject within 1",
+#                 with ≥ 10 DIA detections, and the two are different objects
+#   3. Distinct   each component has its own dp2.Object within 1"; |Δr| ≤ 3 mag
+#   4. Time       both ANTARES baselines ≥ 60 d, overlap after shifting by the
+#                 lag ≥ 90 d, and |lag| ≤ half the shorter baseline
+#                 (longer lags can't be measured from these light curves and
+#                 are where seasonal-gap aliases live)
 
+SEP_MIN_AS      = 0.7
+SEP_MAX_AS      = 5.0
+MATCH_RADIUS_AS = 1.0
+MIN_DIA_SOURCES = 10
+MAX_DMAG        = 3.0
+MIN_BASELINE_D  = 60.0
+MIN_OVERLAP_D   = 90.0
+MAX_LAG_FRAC    = 0.5
+
+
+def _sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
+    return 3600.0 * math.hypot((ra1 - ra2) * math.cos(math.radians(0.5 * (dec1 + dec2))),
+                               dec1 - dec2)
+
+
+def _check_time_overlap(a0: float, a1: float, b0: float, b1: float,
+                        lag_days: float) -> tuple[bool, str]:
+    """Rule 4 from the two components' detection baselines (MJD)."""
+    if not (a0 and a1 and b0 and b1):
+        return False, "baseline_unknown"
+    span = min(a1 - a0, b1 - b0)
+    if span < MIN_BASELINE_D:
+        return False, f"short_baseline({span:.0f}d)"
+    lag = abs(lag_days)
+    if lag > MAX_LAG_FRAC * span:
+        return False, f"lag_too_long({lag:.0f}d > {MAX_LAG_FRAC:.1f}x{span:.0f}d baseline)"
+    ov_plus  = min(a1, b1 + lag) - max(a0, b0 + lag)
+    ov_minus = min(a1, b1 - lag) - max(a0, b0 - lag)
+    overlap = max(ov_plus, ov_minus)
+    if overlap < MIN_OVERLAP_D:
+        return False, f"low_overlap({overlap:.0f}d)"
+    return True, f"baseline={span:.0f}d overlap={overlap:.0f}d"
+
+
+def _antares_baseline(locus) -> tuple[float, float]:
+    p = locus.properties or {}
+    return (float(p.get("oldest_alert_observation_time", 0) or 0),
+            float(p.get("newest_alert_observation_time", 0) or 0))
+
+
+def _dp2_baseline(service, dia_object_id: int) -> tuple[float, float]:
+    q = ("SELECT MIN(midpointMjdTai) AS t0, MAX(midpointMjdTai) AS t1 FROM dp2.DiaSource "
+         f"WHERE diaObjectId = {int(dia_object_id)}")
+    rows = list(service.search(q))
+    if not rows or rows[0]["t0"] is None:
+        return 0.0, 0.0
+    return float(rows[0]["t0"]), float(rows[0]["t1"])
+
+
+def _nearest_dp2(service, ra_c: float, dec_c: float):
+    """Nearest dp2.DiaObject and dp2.Object within MATCH_RADIUS_AS of (ra_c, dec_c)."""
+    r_deg = MATCH_RADIUS_AS / 3600.0
+    qd = ("SELECT diaObjectId, ra, dec, nDiaSources FROM dp2.DiaObject "
+          f"WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra_c}, {dec_c}, {r_deg})) = 1")
+    qo = ("SELECT objectId, coord_ra, coord_dec, r_psfFlux FROM dp2.Object "
+          f"WHERE CONTAINS(POINT('ICRS', coord_ra, coord_dec), CIRCLE('ICRS', {ra_c}, {dec_c}, {r_deg})) = 1")
+    dias = list(service.search(qd, maxrec=20))
+    objs = list(service.search(qo, maxrec=20))
+    dia = min(dias, key=lambda d: _sep_arcsec(ra_c, dec_c, float(d["ra"]), float(d["dec"])), default=None)
+    obj = min(objs, key=lambda o: _sep_arcsec(ra_c, dec_c, float(o["coord_ra"]), float(o["coord_dec"])), default=None)
+    return dia, obj
+
+
+def _check_dp2(service, pos_a, pos_b):
+    """Rules 2 and 3 at the two exact component positions -> (ok, note, (diaIdA, diaIdB))."""
+    dia_a, obj_a = _nearest_dp2(service, *pos_a)
+    dia_b, obj_b = _nearest_dp2(service, *pos_b)
+    if dia_a is None or dia_b is None:
+        return False, f"dp2_DiaObj_missing(A={dia_a is not None},B={dia_b is not None})", None
+    ids = (int(dia_a["diaObjectId"]), int(dia_b["diaObjectId"]))
+    if ids[0] == ids[1]:
+        return False, "same_dp2_DiaObject", ids
+    n_a, n_b = int(dia_a["nDiaSources"]), int(dia_b["nDiaSources"])
+    if min(n_a, n_b) < MIN_DIA_SOURCES:
+        return False, f"few_DIA_detections(A={n_a},B={n_b})", ids
+    if obj_a is None or obj_b is None:
+        return False, f"dp2_Object_missing(A={obj_a is not None},B={obj_b is not None})", ids
+    if int(obj_a["objectId"]) == int(obj_b["objectId"]):
+        return False, "same_dp2_Object", ids
+    fa, fb = obj_a["r_psfFlux"], obj_b["r_psfFlux"]
+    if not (fa and fb and float(fa) > 0 and float(fb) > 0):
+        return False, "dp2_r_flux_missing", ids
+    mag_a = 31.4 - 2.5 * math.log10(float(fa))
+    mag_b = 31.4 - 2.5 * math.log10(float(fb))
+    dmag = abs(mag_a - mag_b)
+    if dmag > MAX_DMAG:
+        return False, f"dmag={dmag:.2f}>{MAX_DMAG}", ids
+    return True, f"nDIA={n_a},{n_b} r={mag_a:.2f},{mag_b:.2f} dmag={dmag:.2f}", ids
+
+
+def _component_positions(row, id_a, id_b):
+    """
+    (pos_a, pos_b, loci) for a candidate row. ANTARES loci give exact positions
+    and baselines; otherwise use the stored (ra, dec) / (ra_b, dec_b).
+    """
     if id_a and id_b and id_a.startswith("ANT") and id_b.startswith("ANT"):
-        try:
-            from antares_client.search import get_by_id
-            la = get_by_id(id_a)
-            lb = get_by_id(id_b)
-            if la is None or lb is None:
-                return False, "locus_not_found"
-            pos_a = (float(la.ra), float(la.dec))
-            pos_b = (float(lb.ra), float(lb.dec))
-            pa, pb = la.properties or {}, lb.properties or {}
-            a0, a1 = float(pa.get("oldest_alert_observation_time", 0)), float(pa.get("newest_alert_observation_time", 0))
-            b0, b1 = float(pb.get("oldest_alert_observation_time", 0)), float(pb.get("newest_alert_observation_time", 0))
-            span_a, span_b = a1 - a0, b1 - b0
-            if min(span_a, span_b) < 60.0:
-                return False, f"short_baseline({min(span_a, span_b):.1f}d)"
-            ov_plus = min(a1, b1 + lag_days) - max(a0, b0 + lag_days)
-            ov_minus = min(a1, b1 - lag_days) - max(a0, b0 - lag_days)
-            overlap = max(ov_plus, ov_minus)
-            if overlap < 45.0:
-                return False, f"low_overlap({overlap:.1f}d)"
-            ov_note = f"overlap={overlap:.1f}d"
-        except Exception as exc:
-            ov_note = f"antares_skip({exc})"
-
-    try:
-        service = get_tap_service()
-        if pos_b is not None:
-            # Query dp2.DiaObject and dp2.Object within 2" of each exact component
-            def _nearest_obj(ra_c: float, dec_c: float):
-                r_deg = 2.0 / 3600.0
-                qd = f"SELECT diaObjectId, nDiaSources FROM dp2.DiaObject WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra_c}, {dec_c}, {r_deg})) = 1 AND nDiaSources >= 5"
-                qo = f"SELECT objectId, r_psfFlux FROM dp2.Object WHERE CONTAINS(POINT('ICRS', coord_ra, coord_dec), CIRCLE('ICRS', {ra_c}, {dec_c}, {r_deg})) = 1 AND r_psfFlux > 0"
-                dias = list(service.search(qd, maxrec=5))
-                objs = list(service.search(qo, maxrec=5))
-                return dias, objs
-
-            dias_a, objs_a = _nearest_obj(*pos_a)
-            dias_b, objs_b = _nearest_obj(*pos_b)
-            if not dias_a or not dias_b:
-                return False, f"dp2_DiaObj_missing(A={len(dias_a)},B={len(dias_b)})"
-            if {int(d["diaObjectId"]) for d in dias_a} == {int(d["diaObjectId"]) for d in dias_b}:
-                return False, "same_dp2_DiaObject"
-            if objs_a and objs_b:
-                ids_oa = {int(o["objectId"]) for o in objs_a}
-                ids_ob = {int(o["objectId"]) for o in objs_b}
-                if ids_oa & ids_ob:
-                    return False, "same_dp2_Object"
-                mag_a = 31.4 - 2.5 * math.log10(float(objs_a[0]["r_psfFlux"]))
-                mag_b = 31.4 - 2.5 * math.log10(float(objs_b[0]["r_psfFlux"]))
-                dmag = abs(mag_a - mag_b)
-                if dmag > 3.0:
-                    return False, f"dmag={dmag:.2f}>3.0"
-                return True, f"{ov_note}; dp2_ok(r={mag_a:.2f},{mag_b:.2f},dmag={dmag:.2f})"
-            return True, f"{ov_note}; dp2_DiaObj_distinct"
-
-        dias = fetch_objects_tap(ra, dec, radius_arcsec=35.0, min_nobs=5, max_results=10, schema="dp2")
-        if len(dias) < 2:
-            return False, f"dp2_DiaObj={len(dias)}<2"
-        return True, f"{ov_note}; dp2_DiaObj={len(dias)}"
-    except Exception as exc:
-        return False, f"dp2_err({exc})"
+        from antares_client.search import get_by_id
+        la, lb = get_by_id(id_a), get_by_id(id_b)
+        if la is None or lb is None:
+            return None, None, None
+        return (float(la.ra), float(la.dec)), (float(lb.ra), float(lb.dec)), (la, lb)
+    ra_b, dec_b = row.get("ra_b"), row.get("dec_b")
+    if ra_b is not None and dec_b is not None and pd.notna(ra_b) and pd.notna(dec_b):
+        return (float(row["ra"]), float(row["dec"])), (float(ra_b), float(dec_b)), None
+    return None, None, None
 
 
 def vet_candidates() -> list[dict]:
-    """Deduplicate survey_results.db and apply all 4 automated lens-vetting rules."""
+    """Apply the 4 vetting rules to every candidate pair in survey_results.db."""
     if not SURVEY_DB.exists():
         return []
     conn = sqlite3.connect(SURVEY_DB)
@@ -202,46 +250,82 @@ def vet_candidates() -> list[dict]:
     finally:
         conn.close()
 
-    # Deduplicate by 35" sky region, skipping known benchmarks
-    unique_rows = []
-    for _, row in df.iterrows():
-        if row["anchor"] in KNOWN_BENCHMARKS:
-            continue
-        if any(
-            np.hypot(
-                (row["ra"] - s["ra"]) * np.cos(np.radians(s["dec"])) * 3600.0,
-                (row["dec"] - s["dec"]) * 3600.0,
-            ) < 35.0
-            for s in unique_rows
-        ):
-            continue
-        unique_rows.append(row)
+    # Deduplicate by pair_id only. (The old 35" region dedup let a high-score
+    # wide pair hide a compact pair in the same field.)
+    df = df[~df["anchor"].isin(KNOWN_BENCHMARKS)].drop_duplicates(subset="pair_id")
 
-    survivors = []
-    for row in unique_rows:
-        if float(row["sep"]) < 0.7:
-            continue
+    service = None
+    survivors, reasons = [], {}
+
+    def reject(row, why):
+        key = why.split("(")[0].split("=")[0]
+        reasons[key] = reasons.get(key, 0) + 1
+        _log(f"  Rejected {row['anchor']} [{row['pair_id']}]: {why}")
+
+    for _, row in df.iterrows():
+        row = row.to_dict()
         if int(row["rungs"]) < 4:
+            reject(row, f"rungs={int(row['rungs'])}<4")
+            continue
+        if not (SEP_MIN_AS <= float(row["sep"]) <= SEP_MAX_AS):
+            reject(row, f"sep_outside_window({float(row['sep']):.2f}\")")
             continue
 
         ids = _split_pair_ids(str(row["pair_id"]))
         id_a, id_b = ids if ids is not None else (None, None)
-        ok, notes = _check_antares_and_dp2(id_a, id_b, float(row["ra"]), float(row["dec"]), float(row["lag_days"]))
+        try:
+            pos_a, pos_b, loci = _component_positions(row, id_a, id_b)
+        except Exception as exc:
+            reject(row, f"position_lookup_failed({exc})")
+            continue
+        if pos_a is None:
+            reject(row, "no_component_positions")
+            continue
+
+        sep = _sep_arcsec(*pos_a, *pos_b)
+        if not (SEP_MIN_AS <= sep <= SEP_MAX_AS):
+            reject(row, f"component_sep_outside_window({sep:.2f}\")")
+            continue
+
+        try:
+            if service is None:
+                service = get_tap_service()
+            ok, d_note, dia_ids = _check_dp2(service, pos_a, pos_b)
+        except Exception as exc:
+            ok, d_note, dia_ids = False, f"dp2_err({exc})", None
         if not ok:
-            _log(f"  Rejected {row['anchor']}: {notes}")
+            reject(row, d_note)
+            continue
+
+        try:
+            if loci is not None:
+                (a0, a1), (b0, b1) = _antares_baseline(loci[0]), _antares_baseline(loci[1])
+                src = "ANTARES"
+            else:
+                (a0, a1), (b0, b1) = _dp2_baseline(service, dia_ids[0]), _dp2_baseline(service, dia_ids[1])
+                src = "DP2"
+            ok, t_note = _check_time_overlap(a0, a1, b0, b1, float(row["lag_days"]))
+            t_note = f"{src} {t_note}"
+        except Exception as exc:
+            ok, t_note = False, f"baseline_err({exc})"
+        if not ok:
+            reject(row, t_note)
             continue
 
         survivors.append({
             "anchor": row["anchor"],
             "pair_id": row["pair_id"],
-            "ra": round(float(row["ra"]), 5),
-            "dec": round(float(row["dec"]), 5),
-            "sep": round(float(row["sep"]), 2),
+            "ra_a": round(pos_a[0], 6), "dec_a": round(pos_a[1], 6),
+            "ra_b": round(pos_b[0], 6), "dec_b": round(pos_b[1], 6),
+            "sep": round(sep, 2),
             "lag_days": round(float(row["lag_days"]), 1),
             "score": round(float(row["score"]), 3),
             "rungs": int(row["rungs"]),
-            "notes": notes,
+            "notes": f"{t_note}; {d_note}",
         })
+
+    _log(f"  Vetting: {len(df)} pairs -> {len(survivors)} survivor(s). "
+         f"Rejections: {dict(sorted(reasons.items(), key=lambda kv: -kv[1]))}")
 
     if survivors:
         pd.DataFrame(survivors).to_csv(VETTED_CSV, index=False)
@@ -252,7 +336,7 @@ def vet_candidates() -> list[dict]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Weekly Rubin/LSST automated sweep & vetting.")
-    parser.add_argument("--vet-only", action="store_true", help="Only run the 4-rule vetting on existing survey_results.db")
+    parser.add_argument("--vet-only", action="store_true", help="Only run the 4-rule vetting (geometry, variability, distinct sources, time overlap) on survey_results.db")
     args = parser.parse_args()
 
     _log("=== Weekly Rubin/LSST Sweep Started ===")
