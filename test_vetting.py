@@ -45,7 +45,7 @@ ws.VETTED_CSV = __import__("pathlib").Path(tmp, "v.csv"); ws.LOG_FILE = __import
 # --- cases ---------------------------------------------------------------
 rows = []; flux = lambda m: 10 ** (-0.4 * (m - 31.4))
 def case(tag, sep, lag, rungs=5, nA=30, nB=30, dm=0.5, tA=(61000, 61400), tB=(61000, 61400),
-         same_dia=False, ant=True, objB=True):
+         same_dia=False, ant=True, objB=True, lag_unc=None):
     k = len(rows); ra, dec = 50 + k * 0.01, DEC0; rb, db = off(ra, dec, sep)
     ia, ib = f"ANT2026{tag:>12}"[:19].replace(" ", "a")+"a", None
     ia = ("ANT2026" + f"{k:02d}" + "a" * 16)[:19]; ib = ("ANT2026" + f"{k:02d}" + "b" * 16)[:19]
@@ -57,7 +57,7 @@ def case(tag, sep, lag, rungs=5, nA=30, nB=30, dm=0.5, tA=(61000, 61400), tB=(61
     if not same_dia: DIA.append((2000+k, rb, db, nB)); SRC_T[2000+k] = tB
     OBJ.append((3000+k, ra, dec, flux(20)))
     if objB: OBJ.append((4000+k, rb, db, flux(20 + dm)))
-    rows.append(dict(pair_id=pid, anchor=tag, ra=ra, dec=dec, sep=sep, lag_days=lag, score=0.5,
+    rows.append(dict(pair_id=pid, anchor=tag, ra=ra, dec=dec, sep=sep, lag_days=lag, lag_unc=(0.1 * lag if lag_unc is None else lag_unc), score=0.5,
                      rungs=rungs, ra_b=rb, dec_b=db))
 case("GOOD_compact", 2.0, 40)
 case("GOOD_dp2_ids", 1.5, 30, ant=False)
@@ -70,6 +70,7 @@ case("lag_247_short_base", 2.0, 247.5, tA=(61000, 61250), tB=(61000, 61250))
 case("low_overlap", 2.0, 10, tA=(61000, 61400), tB=(61390, 61790))
 case("rungs_3", 2.0, 40, rungs=3)
 case("no_objB", 2.0, 40, objB=False)
+case("imprecise_lag", 2.0, 40, lag_unc=30.0)
 c = sqlite3.connect(ws.SURVEY_DB)
 import pandas as pd; pd.DataFrame(rows).to_sql("candidates", c, index=False); c.close()
 

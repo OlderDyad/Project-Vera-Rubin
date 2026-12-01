@@ -132,6 +132,9 @@ def _split_pair_ids(pair_id: str) -> tuple[str, str] | None:
 #                 lag ≥ 90 d, and |lag| ≤ half the shorter baseline
 #                 (longer lags can't be measured from these light curves and
 #                 are where seasonal-gap aliases live)
+#   5. Precision  lag_unc / |lag| ≤ 0.30. Synthetic tests (test_dp2_controls.py
+#                 C3) show this — not the rung count — is what separates real
+#                 lags from unrelated red-noise pairs on Rubin seasons.
 
 SEP_MIN_AS      = 0.7
 SEP_MAX_AS      = 5.0
@@ -141,6 +144,7 @@ MAX_DMAG        = 3.0
 MIN_BASELINE_D  = 60.0
 MIN_OVERLAP_D   = 90.0
 MAX_LAG_FRAC    = 0.5
+MAX_FRAC_LAG_UNC = 0.30
 
 
 def _sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
@@ -270,6 +274,13 @@ def vet_candidates() -> list[dict]:
         if not (SEP_MIN_AS <= float(row["sep"]) <= SEP_MAX_AS):
             reject(row, f"sep_outside_window({float(row['sep']):.2f}\")")
             continue
+        lag, lag_unc = abs(float(row["lag_days"] or 0)), row.get("lag_unc")
+        if lag_unc is None or pd.isna(lag_unc) or lag <= 0:
+            reject(row, "lag_unc_missing")
+            continue
+        if float(lag_unc) / lag > MAX_FRAC_LAG_UNC:
+            reject(row, f"lag_imprecise({float(lag_unc):.0f}/{lag:.0f}d > {MAX_FRAC_LAG_UNC:.2f})")
+            continue
 
         ids = _split_pair_ids(str(row["pair_id"]))
         id_a, id_b = ids if ids is not None else (None, None)
@@ -336,7 +347,7 @@ def vet_candidates() -> list[dict]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Weekly Rubin/LSST automated sweep & vetting.")
-    parser.add_argument("--vet-only", action="store_true", help="Only run the 4-rule vetting (geometry, variability, distinct sources, time overlap) on survey_results.db")
+    parser.add_argument("--vet-only", action="store_true", help="Only run the vetting rules (geometry, variability, distinct sources, time overlap, lag precision) on survey_results.db")
     args = parser.parse_args()
 
     _log("=== Weekly Rubin/LSST Sweep Started ===")

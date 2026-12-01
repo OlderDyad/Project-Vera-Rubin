@@ -466,7 +466,7 @@ def score_pair(lc_A, lc_B, oid_A, oid_B, sep_arcsec=None, delay_uncertain=False)
     except Exception as e:
         res["rungs"]["rung4"] = {"passed": False, "score": 0.0, "error": str(e)}
 
-    # ── Rung 5: Microlensing signature (band-normalized, gap-safe) ──────────
+    # ── Rung 5: Long-term shared variability (+ microlensing hint) ─────────
     try:
         gi = _gap_safe_interp(tA, fA, tB, fB, lag_shift, step_days=3.0)
         if gi is not None:
@@ -481,14 +481,20 @@ def score_pair(lc_A, lc_B, oid_A, oid_B, sep_arcsec=None, delay_uncertain=False)
             short_r = 0.0
             if fAr.std() > 1e-9 and fBr.std() > 1e-9:
                 short_r, _ = stats.pearsonr(fAr, fBr)
-            passed = (long_r  > THRESHOLDS["micro_long_min"] and
-                      short_r < THRESHOLDS["micro_short_max"])
-            score  = max(0.0, (float(long_r) - abs(float(short_r)-0.15)) / 1.5)
+            # Pass on shared long-term variability. Microlensing (weak
+            # short-timescale correlation) is recorded as a hint but NOT
+            # required: synthetic tests (test_dp2_controls.py C2/C3) showed the
+            # old "short_r < micro_short_max" requirement failed 9/10 genuine
+            # lagged pairs while passing many unrelated ones.
+            passed = long_r > THRESHOLDS["micro_long_min"]
+            score  = max(0.0, float(long_r)) if passed else 0.0
+            micro_hint = bool(passed and short_r < THRESHOLDS["micro_short_max"])
         else:
-            passed, score, long_r, short_r = False, 0.0, 0.0, 0.0
+            passed, score, long_r, short_r, micro_hint = False, 0.0, 0.0, 0.0, False
         res["rungs"]["rung5"] = {"passed": passed, "score": score,
                                   "long_r": float(long_r),
-                                  "short_r": float(short_r)}
+                                  "short_r": float(short_r),
+                                  "microlensing_hint": micro_hint}
     except Exception as e:
         res["rungs"]["rung5"] = {"passed": False, "score": 0.0, "error": str(e)}
 

@@ -62,3 +62,12 @@ desktop.ini
 *.key
 .env
 secrets.py
+
+# ── Backups, one-off patch scripts, runtime files ──────────────────
+*.bak*
+*.done
+.fuse_hidden*
+*.db
+outputs/*.log
+outputs/*.csv
+outputs/validation/cache/

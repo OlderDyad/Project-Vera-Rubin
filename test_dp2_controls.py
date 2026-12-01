@@ -12,7 +12,10 @@ Controls:
   C. Synthetic controls (offline, deterministic):
      - C1: check_dp2_object_pair() positive & negative unit checks
      - C2: 18-day lagged Rubin-cadence DRW quasar under SETTINGS_RUBIN (2d bins)
-     - C3: Uncorrelated Season-1-burst + 240d-gap + Season-2 pair (must fail Rungs 2/4/5)
+     - C3: Realistic Rubin seasons (~150 d + 240 d gap + ~150 d), statistical:
+           20 unrelated DRW pairs (negatives) and 10 lagged pairs (positives)
+           through the same chain weekly_sweep.py applies (rungs >= 4,
+           lag_unc/|lag| <= 0.30, |lag| <= half baseline).
 
 Usage:
     python test_dp2_controls.py
@@ -41,6 +44,22 @@ from rubin_settings_patch import SETTINGS_RUBIN
 from rubin_tap_adapter import get_tap_service
 
 LASAIR_1053_URL = "https://lasair.lsst.ac.uk/watchlists/1053/"
+
+# Published geometry of known lensed quasars, used to tell whether a DP2 pair
+# that passes the filters is the lensed images or a chance neighbour.
+# key: substring of the SIMBAD main_id
+KNOWN_LEQ_GEOMETRY = {
+    "J1838-3427": {"sep": 1.0, "flux_ratio": 27.0, "ref": "Winn+2000 (astro-ph/0008036)"},
+}
+SEP_MATCH_TOL_AS = 0.5
+MAX_DMAG_RULE = 3.0
+
+
+def _known_geometry(main_id: str):
+    for key, geo in KNOWN_LEQ_GEOMETRY.items():
+        if key in main_id:
+            return geo
+    return None
 
 
 def _fetch_lasair_1053_rows() -> list[dict]:
@@ -194,8 +213,18 @@ def run_control_b_simbad_leq(service, lasair_rows: list[dict]) -> int:
             in_dp2.append((u, dias, objs))
 
     print(f"Known southern LeQ/LeQ? inside DP2 footprint: {len(in_dp2)}/{len(unique_leq)}")
+    real_positive = []
     for u, dias, objs in in_dp2:
         print(f"  HIT {u['id']} ({u['otype']}) at ({u['ra']:.4f}, {u['dec']:.4f}): dp2.DiaObj={len(dias)}, dp2.Obj={len(objs)}")
+        geo = _known_geometry(u["id"])
+        if geo:
+            dmag_pub = 2.5 * math.log10(geo["flux_ratio"])
+            print(f"    published: image sep {geo['sep']:.1f}\", flux ratio {geo['flux_ratio']:.0f}:1 "
+                  f"(dmag {dmag_pub:.1f}) [{geo['ref']}]")
+            if dmag_pub > MAX_DMAG_RULE:
+                print(f"    -> NOT RECOVERABLE by current rules: dmag {dmag_pub:.1f} > {MAX_DMAG_RULE}")
+        else:
+            print("    published geometry unknown - add it to KNOWN_LEQ_GEOMETRY to verify any passing pair")
         if len(dias) >= 2:
             for i in range(len(dias)):
                 for j in range(i + 1, len(dias)):
@@ -205,8 +234,21 @@ def run_control_b_simbad_leq(service, lasair_rows: list[dict]) -> int:
                     oa = _fetch_nearest_dp2_object(service, ra_a, dec_a, radius_arcsec=1.5)
                     ob = _fetch_nearest_dp2_object(service, ra_b, dec_b, radius_arcsec=1.5)
                     ok, reason, _ = check_dp2_object_pair(oa, ob, sep)
-                    print(f"    pair sep={sep:.2f}\" -> check_dp2_object_pair: ok={ok} ({reason})")
-    return len(in_dp2)
+                    verdict = ""
+                    if ok and geo:
+                        if abs(sep - geo["sep"]) <= SEP_MATCH_TOL_AS:
+                            verdict = "  ==> REAL POSITIVE (matches published image separation)"
+                            real_positive.append(u["id"])
+                        else:
+                            verdict = (f"  ==> CHANCE PAIR (published image sep {geo['sep']:.1f}\"; "
+                                       "this pair is not the lensed images)")
+                    elif ok:
+                        verdict = "  ==> UNVERIFIED (no published geometry)"
+                    print(f"    pair sep={sep:.2f}\" -> check_dp2_object_pair: ok={ok} ({reason}){verdict}")
+    summary = ", ".join(real_positive) if real_positive else "NONE available yet"
+    print(f"\nReal-data positive controls in DP2 (passing pair matches published geometry): "
+          f"{len(real_positive)} - {summary}")
+    return len(real_positive)
 
 
 def _simulate_drw(mjd: np.ndarray, tau_d: float, sigma_mag: float, rng: np.random.Generator) -> np.ndarray:
@@ -292,32 +334,63 @@ def run_control_c_synthetic() -> None:
         assert res["rungs_passed"] >= 4, f"C2 rungs_passed too low: {res['rungs_passed']}"
         for rk in ("rung1", "rung2", "rung4"):
             assert rungs.get(rk, {}).get("passed"), f"C2 {rk} failed: {rungs.get(rk)}"
-        # An un-microlensed 0.02-mag-noise twin naturally has short_r > 0.50, so Rung 5's
-        # microlensing decorrelation cut (short_r < 0.50) isn't expected to trigger without microlensing.
-        assert rungs.get("rung5", {}).get("long_r", 0.0) > 0.45, f"C2 rung5 long_r too low: {rungs.get('rung5')}"
-        print("  [PASS] C2: 18-day Rubin 2d-bin ZDCF recovered cleanly (R1/R2/R4 PASS, R5 long_r > 0.45)")
+        # Rung 5 now passes on shared long-term variability; microlensing is only a hint.
+        assert rungs.get("rung5", {}).get("passed"), f"C2 rung5 failed on an ideal lensed pair: {rungs.get('rung5')}"
+        print("  [PASS] C2: 18-day Rubin 2d-bin ZDCF recovered cleanly (R1/R2/R4/R5 PASS)")
 
-        # ── C3: Seasonal-gap negative control (Season 1 burst + 240d gap + Season 2) ──
-        rng1 = np.random.default_rng(101)
-        rng2 = np.random.default_rng(202)
-        s1_a = np.sort(rng1.uniform(61090.0, 61100.0, 100))
-        s2_a = np.sort(rng1.uniform(61343.0, 61375.0, 20))
-        mjd_a = np.concatenate([s1_a, s2_a])
-        s1_b = np.sort(rng2.uniform(61090.0, 61100.0, 100))
-        s2_b = np.sort(rng2.uniform(61343.0, 61375.0, 20))
-        mjd_b = np.concatenate([s1_b, s2_b])
+        # ── C3: Realistic-season statistical control ─────────────────────────
+        # Two ~150-day seasons separated by a 240-day gap, ~3-day cadence.
+        # Negatives: independent DRW quasars (unrelated pair).
+        # Positives: one DRW realisation seen twice with lag 15/30/60 d.
+        # Both go through the chain weekly_sweep.py applies.
+        def _seasons(rng):
+            t = np.concatenate([np.arange(60900.0, 61050.0, 3.0), np.arange(61290.0, 61440.0, 3.0)])
+            return np.sort(t + rng.uniform(-0.4, 0.4, len(t)))
 
-        drw1 = _simulate_drw(mjd_a, tau_d=40.0, sigma_mag=0.25, rng=rng1)
-        drw2 = _simulate_drw(mjd_b, tau_d=40.0, sigma_mag=0.25, rng=rng2)
-        lc_gap_a = _drw_to_rubin_df(mjd_a, 20.0, drw1, rng1)
-        lc_gap_b = _drw_to_rubin_df(mjd_b, 20.5, drw2, rng2)
+        def _chain(res, lc_a, lc_b):
+            lag = abs(res["best_lag"] or 0.0)
+            unc = res.get("lag_uncertainty") or 999.0
+            span = min(np.ptp(lc_a["mjd"]), np.ptp(lc_b["mjd"]))
+            rungs_ok = res["rungs_passed"] >= 4
+            return rungs_ok, (rungs_ok and lag > 0 and unc / lag <= 0.30 and lag <= 0.5 * span)
 
-        res_gap = rubin_survey_v3.score_pair(lc_gap_a, lc_gap_b, "GAP_A", "GAP_B", sep_arcsec=2.5)
-        r_gap = res_gap["rungs"]
-        print(f"  C3 (uncorrelated seasonal-gap burst): R2={r_gap.get('rung2',{}).get('passed')}, R4={r_gap.get('rung4',{}).get('passed')}, R5={r_gap.get('rung5',{}).get('passed')}")
-        for rk in ("rung2", "rung4", "rung5"):
-            assert not r_gap.get(rk, {}).get("passed"), f"C3 {rk} unexpectedly passed on seasonal gap: {r_gap.get(rk)}"
-        print("  [PASS] C3: Seasonal-gap interpolation guard rejected Rungs 2, 4, and 5")
+        n_neg, n_pos = 20, 10
+        neg_rungs = neg_chain = 0
+        for k in range(n_neg):
+            r1, r2 = np.random.default_rng(500 + k), np.random.default_rng(1500 + k)
+            ta, tb = _seasons(r1), _seasons(r2)
+            a = _drw_to_rubin_df(ta, 20.0, _simulate_drw(ta, 60.0, 0.25, r1), r1)
+            b = _drw_to_rubin_df(tb, 20.4, _simulate_drw(tb, 60.0, 0.25, r2), r2)
+            ro, co = _chain(rubin_survey_v3.score_pair(a, b, "NEG_A", "NEG_B", sep_arcsec=2.0), a, b)
+            neg_rungs += ro
+            neg_chain += co
+
+        pos_chain, pos_lag_ok = 0, 0
+        for k in range(n_pos):
+            lag_true = (15.0, 30.0, 60.0)[k % 3]
+            rng = np.random.default_rng(2500 + k)
+            ta, tb = _seasons(rng), _seasons(rng)
+            t_all = np.concatenate([ta, tb + lag_true])
+            o = np.argsort(t_all)
+            d = _simulate_drw(t_all[o], 60.0, 0.25, rng)
+            inv = np.empty_like(o)
+            inv[o] = np.arange(len(o))
+            a = _drw_to_rubin_df(ta, 20.0, d[inv[:len(ta)]], rng)
+            b = _drw_to_rubin_df(tb, 20.0, d[inv[len(ta):]], rng, flux_scale=0.6)
+            res = rubin_survey_v3.score_pair(a, b, "POS_A", "POS_B", sep_arcsec=2.0)
+            _, co = _chain(res, a, b)
+            pos_chain += co
+            pos_lag_ok += abs(abs(res["best_lag"] or 0) - lag_true) <= max(3.0, 0.15 * lag_true)
+
+        print(f"  C3 negatives (unrelated): rungs>=4 alone {neg_rungs}/{n_neg}; full chain {neg_chain}/{n_neg}")
+        print(f"  C3 positives (lag 15/30/60 d): full chain {pos_chain}/{n_pos}; lag within 15% {pos_lag_ok}/{n_pos}")
+        if neg_rungs > n_neg // 2:
+            print("  NOTE: the rung count alone does not separate unrelated pairs on Rubin seasons;")
+            print("        lag precision and lag <= half baseline do the work.")
+        assert neg_chain <= 3, f"C3 false-pass rate too high: {neg_chain}/{n_neg}"
+        assert pos_chain >= 8, f"C3 true-pass rate too low: {pos_chain}/{n_pos}"
+        assert pos_lag_ok >= 8, f"C3 lag recovery too poor: {pos_lag_ok}/{n_pos}"
+        print(f"  [PASS] C3: realistic seasons — false pass {neg_chain}/{n_neg}, true pass {pos_chain}/{n_pos}")
     finally:
         rubin_survey_v3.SETTINGS = old_settings
 
