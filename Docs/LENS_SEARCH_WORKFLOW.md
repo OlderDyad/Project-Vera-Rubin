@@ -31,6 +31,8 @@ Galaxy-scale lensed quasars are mostly **0.5–2″** apart, too close for Rubin
 
 **Resume:** if the RSP run stops, rerun the same `nohup` line; finished targets are skipped. Targets marked `error` are retried.
 
+**Rubin light curves for any position (RSP notebook):** find `dp2.Object` within 0.6″, then `dp2.ForcedSource JOIN dp2.Visit ON visit` → `psfFlux`, `expMidptMJD`. Reduced χ² against a constant tells real variability from noise; A−B in the same visits cancels calibration errors and gives the colour check. `dp2.DiaSource` alone records only >5σ changes and missed both Z pairs.
+
 **Single-candidate checks:**
 - `python euclid_check.py --ra <ra> --dec <dec> --name <name>`: Euclid cutouts.
 - In the RSP notebook, set `fit_targets = [...]`, then run `%run -i ~/Project-Vera-Rubin/rsp_two_psf_fit.py`.
@@ -91,8 +93,8 @@ Galaxy-scale lensed quasars are mostly **0.5–2″** apart, too close for Rubin
 |---|---|---|---|---|
 | **EDFS-b_321** | 63.63705, −46.93999 | 0.66″ | Two point sources in 4 Euclid bands; constant geometry; Δm 1.2–1.4 (spread 0.2); both QSO (Euclid spectra); **z = 1.727 / 1.730**, [OIII] in both; WISE W1−W2 = 1.13 (quasar); Rubin variable (37 DIA); no Gaia PM; not in SIMBAD/Euclid lens cat | **Strong candidate** — needs resolved spectroscopy / lens galaxy |
 | **EDFS-a_239** | 59.31813, −49.74411 | 0.83″ | Two point sources in 4 bands; constant geometry; shared line at 16,188 Å (z ≈ 1.467 both; pipeline mislabels one as [OII] z = 3.34); fainter image redder (Δm 1.56 VIS vs 0.3–0.6 NIR); WISE W1−W2 = 1.3–1.45 (quasar) | **Candidate** — lens or binary quasar |
-| **EDFS-Z2** (J040825.83−495402.6) | 62.10764, −49.90073 | 4.63″ | Euclid same-z pair: both QSO, z = 1.888 / 1.891, Hβ + [OIII] in both; CatWISE W1−W2 1.30; no Gaia motion; est. delay ~570 d (100–2300) | Candidate, lens or binary; bright galaxy ~5″ off-axis; **check Rubin DP2 light curves** |
-| **EDFS-Z1** (J034338.29−492004.7) | 55.90953, −49.33465 | 1.24″ | Euclid same-z pair: both QSO, z = 1.884 / 1.881, Hβ + [OIII] in both; W1−W2 1.16; est. delay ~80 d | Candidate; brighter image swaps between VIS and H |
+| **EDFS-Z2** (J040825.83−495402.6) | 62.10764, −49.90073 | 4.63″ | Euclid same-z pair: both QSO, z = 1.888 / 1.891, Hβ + [OIII] in both; CatWISE W1−W2 1.30; no Gaia motion; est. delay ~570 d (100–2300) | **Downgraded (low):** Rubin DP2 resolves both (~40 visits); A is ~1.1 mag redder in g−z than B with no lens galaxy seen, so likely a binary quasar; no variability yet (χ²ᵣ ≈ 1.2) |
+| **EDFS-Z1** (J034338.29−492004.7) | 55.90953, −49.33465 | 1.24″ | Euclid same-z pair: both QSO, z = 1.884 / 1.881, Hβ + [OIII] in both; W1−W2 1.16; est. delay ~80 d | Candidate; brighter image swaps between VIS and H; Rubin DP2 (blended): strongly variable, χ²ᵣ 15–28, fading coherently in g/r/i |
 | **EUC-W1** (J055214.72−410139.9) | 88.06134, −41.02776 | 2.43″ | Euclid same-z (1.466/1.468), equal-brightness compact images; red NIR-only source ~1.5″ away (possible lens galaxy) | Candidate, medium; quasar check (WISE too faint) pending |
 | EUC-W4…W7 | see `library/lens_candidates.csv` | 15–27″ | Same-z WISE-quasar pairs; would need cluster lenses | Low; most likely physical pairs |
 | EDFS-a_501 | 58.82659, −49.79607 | 2.6″ | Resolved galaxies; arc-like features nearby | Not a quasar lens; possible group-scale lens (low priority) |

@@ -16,13 +16,13 @@ Every entry is a **candidate, not a confirmed lens**. Each one could still be a 
 | [J044646.39−321957.4](figures/J044646.39-321957.4.png) | EUC-W5 | 18.4″ | 1.76 | years if cluster-lensed | wide | low |
 | [J004513.63−641956.2](figures/J004513.63-641956.2.png) | EUC-W6 | 19.0″ | 1.61 | years if cluster-lensed | wide | low |
 | [J130252.10+700641.0](figures/J130252.10+700641.0.png) | EUC-W7 | 27.3″ | 1.33 | years if cluster-lensed | wide | low |
-| [J040825.83−495402.6](figures/J040825.83-495402.6.png) | EDFS-Z2 | 4.63″ | 1.89 | ~570 (100–2300) | wide | medium |
+| [J040825.83−495402.6](figures/J040825.83-495402.6.png) | EDFS-Z2 | 4.63″ | 1.89 | ~570 (100–2300) | wide | low (colours differ) |
 | [J034338.29−492004.7](figures/J034338.29-492004.7.png) | EDFS-Z1 | 1.24″ | 1.88 | ~80 (15–320) | wide | medium |
 | [J035716.35−494438.8](figures/J035716.35-494438.8.png) | EDFS-a_239 | 0.83″ | 1.47 | ~40 (10–160) | compact | medium |
 | [J041432.89−465624.0](figures/J041432.89-465624.0.png) | EDFS-b_321 | 0.66″ | 1.73 | ~28 (6–110) | compact | high |
 | [J055214.72−410139.9](figures/J055214.72-410139.9.png) | EUC-W1 | 2.43″ | 1.47 | ~5 (1–21), very uncertain | wide | medium |
 
-The four pairs 15–27″ apart would need a galaxy group or cluster as the lens. They are most likely physical quasar pairs, and are listed because, if lensed, their delays would be years. EUC-W1 has a red, near-infrared-only source about 1.5″ from both images, which is a possible lens galaxy.
+The four pairs 15–27″ apart would need a galaxy group or cluster as the lens. They are most likely physical quasar pairs, and are listed because, if lensed, their delays would be years. Rubin DP2 forced photometry (2026-12-02): EDFS-Z1 varies strongly (its two images are blended in Rubin). EDFS-Z2's images are resolved but differ by about 1.1 mag in g−z colour with no lens galaxy visible, which points to a binary quasar. EUC-W1 has a red, near-infrared-only source about 1.5″ from both images, which is a possible lens galaxy.
 
 **Columns in the CSV:**
 - `name`: IAU-style J2000 position.
