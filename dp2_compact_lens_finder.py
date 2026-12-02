@@ -293,6 +293,29 @@ def check_blended_object(obj: Optional[dict], ndia: int, dist_arcsec: float) -> 
     return True, "OK"
 
 
+def _tap_query(service, adql: str, maxrec: int, label: str = ""):
+    """
+    TAP query that survives a busy server: up to 2 sync retries, then the
+    async endpoint (no sync time limit). Raises only if all attempts fail.
+    """
+    last = None
+    for attempt in range(3):
+        try:
+            return service.search(adql, maxrec=maxrec)
+        except Exception as exc:
+            last = exc
+            msg = str(exc).lower()
+            if "timeout" not in msg and "timed out" not in msg and "503" not in msg:
+                raise
+            print(f"    {label}: sync query timed out (attempt {attempt + 1}/3)", flush=True)
+            time.sleep(5 * (attempt + 1))
+    print(f"    {label}: switching to async query...", flush=True)
+    try:
+        return service.run_async(adql, maxrec=maxrec)
+    except Exception as exc:
+        raise RuntimeError(f"{label}: TAP query failed after retries ({last}); async: {exc}")
+
+
 def main_blended(fields=None, use_gaia: bool = True, top_n: int = 30) -> int:
     service = get_tap_service()
     OUT_BLENDED_CSV.parent.mkdir(parents=True, exist_ok=True)
@@ -304,21 +327,28 @@ def main_blended(fields=None, use_gaia: bool = True, top_n: int = 30) -> int:
     print("=" * 70)
     print("DP2 BLENDED-LENS PRE-SELECTION (variable + extended + quasar colours)")
     print("=" * 70)
-    rows = []
+    rows, skipped = [], []
     for field_name, f_ra, f_dec in fields:
         t0 = time.time()
         cone = f"CIRCLE('ICRS', {f_ra}, {f_dec}, {SEARCH_RADIUS_DEG})"
-        dres = service.search(
-            f"SELECT diaObjectId, ra, dec, nDiaSources FROM dp2.DiaObject "
-            f"WHERE CONTAINS(POINT('ICRS', ra, dec), {cone}) = 1 AND nDiaSources >= {BLEND_MIN_NDIA}",
-            maxrec=50000)
-        ores = service.search(
-            f"SELECT objectId, coord_ra, coord_dec, g_psfFlux, r_psfFlux, i_psfFlux, "
-            f"refExtendedness, r_extendedness FROM dp2.Object "
-            f"WHERE CONTAINS(POINT('ICRS', coord_ra, coord_dec), {cone}) = 1 "
-            f"AND r_psfFlux >= {flux_faint:.1f} AND r_psfFlux <= {flux_bright:.1f} "
-            f"AND refExtendedness >= {BLEND_MIN_EXT}",
-            maxrec=100000)
+        try:
+            dres = _tap_query(
+                service,
+                f"SELECT diaObjectId, ra, dec, nDiaSources FROM dp2.DiaObject "
+                f"WHERE CONTAINS(POINT('ICRS', ra, dec), {cone}) = 1 AND nDiaSources >= {BLEND_MIN_NDIA}",
+                50000, f"{field_name} DiaObject")
+            ores = _tap_query(
+                service,
+                f"SELECT objectId, coord_ra, coord_dec, g_psfFlux, r_psfFlux, i_psfFlux, "
+                f"refExtendedness, r_extendedness FROM dp2.Object "
+                f"WHERE CONTAINS(POINT('ICRS', coord_ra, coord_dec), {cone}) = 1 "
+                f"AND r_psfFlux >= {flux_faint:.1f} AND r_psfFlux <= {flux_bright:.1f} "
+                f"AND refExtendedness >= {BLEND_MIN_EXT}",
+                100000, f"{field_name} Object")
+        except Exception as exc:
+            print(f"  {field_name:<10}  SKIPPED: {str(exc)[:160]}")
+            skipped.append(field_name)
+            continue
         if len(dres) == 0 or len(ores) == 0:
             print(f"  {field_name:<10}  DIA={len(dres):>6}  ext.Objects={len(ores):>6}  -> 0 ({time.time() - t0:.1f}s)")
             continue
@@ -375,10 +405,12 @@ def main_blended(fields=None, use_gaia: bool = True, top_n: int = 30) -> int:
         df = df.sort_values(["ndia", "r_mag"], ascending=[False, True]).reset_index(drop=True)
     df.to_csv(OUT_BLENDED_CSV, index=False)
     print(f"\n✓ {len(df)} blended-lens pre-selections saved to {OUT_BLENDED_CSV}")
+    if skipped:
+        print(f"  ⚠ Skipped after query failures: {', '.join(skipped)} — rerun later to include them")
     print("  Most are expected to be AGN in host galaxies; the RSP two-point-source fit decides.")
     if len(df):
-        print("\n# Paste into the RSP two-point-source fit cell:")
-        print("targets = [")
+        print("\n# Paste into an RSP notebook cell, then: %run -i ~/Project-Vera-Rubin/rsp_two_psf_fit.py")
+        print("fit_targets = [")
         for idx, r in df.head(top_n).iterrows():
             print(f'    ("{r["field"]}_{idx + 1}_r{r["r_mag"]:.1f}", {r["ra"]}, {r["dec"]}),')
         print("]")

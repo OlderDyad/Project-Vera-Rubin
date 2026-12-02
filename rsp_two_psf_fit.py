@@ -30,6 +30,9 @@ try:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 except NameError:
     pass
+import importlib
+import two_psf_core
+importlib.reload(two_psf_core)   # pick up a fresh `git pull` without restarting the kernel
 from two_psf_core import fit_stamp, fit_psf, combine_bands, _model
 
 
