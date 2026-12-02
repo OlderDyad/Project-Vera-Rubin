@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use the lensed-quasar candidate library or pipeline, please cite it as below."
+title: "Project Vera Rubin: lensed-quasar candidate library and time-delay discovery pipeline for Rubin LSST and Euclid"
+type: software
+authors:
+  - family-names: McKnight
+    given-names: David
+    affiliation: "Independent researcher"
+repository-code: "https://github.com/OlderDyad/Project-Vera-Rubin"
+keywords:
+  - gravitational lensing
+  - strong lensing
+  - lensed quasar candidates
+  - time-delay cosmography
+  - binary quasars
+  - Rubin Observatory
+  - LSST
+  - Euclid
+  - citizen science
+abstract: >-
+  Open pipeline and machine-readable library of new gravitationally lensed quasar
+  candidates found in public Rubin Observatory DP2 and Euclid Q1/DR1 data, ranked
+  by estimated time delay. Two search tracks: same-redshift Euclid slitless-spectroscopy
+  quasar pairs (wide separations, long delays) and two-point-source fits of blended
+  variable Rubin objects (compact separations). All entries are unconfirmed candidates.
+date-released: "2026-12-02"
