@@ -262,9 +262,12 @@ def check_dp2_object_pair(
 # (rsp_two_psf_fit cell) separates the two.
 
 OUT_BLENDED_CSV = Path("outputs/dp2_blended_candidates.csv")
+RSP_TARGETS_CSV = Path("rsp_targets/blended_candidates_r175.csv")   # committed; read by rsp_two_psf_fit.py
+RSP_CONTROL_ROW = ("CONTROL_DES_J0407-5006", 61.7926, -50.1003)   # must come back LENS-LIKE
 BLEND_MIN_NDIA = 15          # strongly variable
 BLEND_MATCH_AS = 1.0         # DiaObject within 1" of the Object centroid
-BLEND_R_BRIGHT = 16.0        # brighter than this: saturation / stars
+BLEND_R_BRIGHT = 17.5        # brighter: near-saturated stars wrongly flagged extended
+                             # (212 of 871 pre-selections piled up at r 16-17 on 2026-12-01)
 BLEND_R_FAINT = 22.5         # fainter than this: morphology unreliable
 BLEND_MAX_GR = 0.6           # quasar-like colours (psf mags)
 BLEND_MAX_RI = 0.6
@@ -404,6 +407,13 @@ def main_blended(fields=None, use_gaia: bool = True, top_n: int = 30) -> int:
     if len(df):
         df = df.sort_values(["ndia", "r_mag"], ascending=[False, True]).reset_index(drop=True)
     df.to_csv(OUT_BLENDED_CSV, index=False)
+    RSP_TARGETS_CSV.parent.mkdir(parents=True, exist_ok=True)
+    with RSP_TARGETS_CSV.open("w", encoding="utf-8") as fh:
+        fh.write("name,ra,dec\n")
+        fh.write("%s,%s,%s\n" % RSP_CONTROL_ROW)
+        for idx, r in df.iterrows():
+            fh.write(f"{r['field']}_{idx + 1}_r{r['r_mag']:.1f}_n{r['ndia']},{r['ra']},{r['dec']}\n")
+    print(f"  RSP batch target list ({len(df) + 1} incl. DES J0407 control): {RSP_TARGETS_CSV}")
     print(f"\n✓ {len(df)} blended-lens pre-selections saved to {OUT_BLENDED_CSV}")
     if skipped:
         print(f"  ⚠ Skipped after query failures: {', '.join(skipped)} — rerun later to include them")

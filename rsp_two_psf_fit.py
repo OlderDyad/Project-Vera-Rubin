@@ -16,7 +16,15 @@ Usage in a notebook cell:
 The PSF for each target and band is measured from the nearest clean
 point-like DP2 object (r 17.5-20.5, 6"-120" away) and held fixed.
 
-Targets can come from:  python dp2_compact_lens_finder.py --mode blended
+Overnight / long lists, from the RSP TERMINAL (survives closing the browser;
+rerun the same command to resume):
+    cd ~/Project-Vera-Rubin
+    nohup python rsp_two_psf_fit.py --csv rsp_targets/blended_candidates_r175.csv \
+          --out ~/two_psf_results > ~/two_psf_results.log 2>&1 &
+    tail -f ~/two_psf_results.log          # watch progress (Ctrl+C stops watching only)
+Results: ~/two_psf_results/results.csv, plus a PNG for every LENS-LIKE target.
+
+Targets come from:  python dp2_compact_lens_finder.py --mode blended
 
 Validated offline (python test_two_psf.py --full, 240 simulated targets):
 doubles recovered 48/48; lone quasars, concentric hosts, off-centre hosts
@@ -37,6 +45,11 @@ from two_psf_core import fit_stamp, fit_psf, combine_bands, _model
 
 
 # ── RSP part ────────────────────────────────────────────────────────────────
+import sys as _sys
+_BATCH = "--csv" in _sys.argv          # headless terminal run (see run_batch)
+if _BATCH:
+    import matplotlib
+    matplotlib.use("Agg")
 import io
 import matplotlib.pyplot as plt
 import astropy.units as u
@@ -114,19 +127,11 @@ def measure_psf(stars, band):
     return None
 
 
-try:
-    _targets = fit_targets        # noqa: F821  (set in the notebook to fit your own list)
-    print(f"Using fit_targets from the notebook ({len(_targets)} targets)")
-except NameError:
-    _targets = DEFAULT_TARGETS
-    print(f"Using the {len(_targets)} default calibration targets (set fit_targets to change)")
-
-summary = []
-fig, axes = plt.subplots(len(_targets), 3, figsize=(10, 3.3 * len(_targets)), squeeze=False)
-for row, (name, ra, dec) in enumerate(_targets):
+def fit_target(name, ra, dec):
+    """Fit one target in g, r, i. Returns (per_band, verdict, psf_txt, r_img, r_fit)."""
     per, psf_note = {}, []
     stars = find_reference_stars(ra, dec)
-    r_img = None
+    r_img = r_fit = None
     for band in BANDS:
         try:
             img, var, pix = fetch_stamp(ra, dec, band)
@@ -140,14 +145,21 @@ for row, (name, ra, dec) in enumerate(_targets):
             if band == "r":
                 r_img, r_fit = img, per[band]
         except Exception as exc:
-            print(f"  {name} {band}: error {str(exc)[:120]}")
+            print(f"    {name} {band}: error {str(exc)[:120]}", flush=True)
             per[band] = None
     verdict = combine_bands(per)
-    bands_txt = "  ".join(
+    psf_txt = f"PSF FWHM from {len(stars)} ref star(s): " + " ".join(psf_note)
+    return per, verdict, psf_txt, r_img, r_fit
+
+
+def bands_text(per):
+    return "  ".join(
         f"{b}:{r['verdict']}({r['sep_as']:.2f}\",{r['dmag']:.1f}mag,S/N{r['snr_faint']:.0f})" if r else f"{b}:--"
         for b, r in per.items())
-    summary.append((name, verdict, bands_txt, f"PSF FWHM from {len(stars)} ref star(s): " + " ".join(psf_note)))
-    ax0, ax1, ax2 = axes[row]
+
+
+def plot_row(axes_row, name, verdict, r_img, r_fit, first_row=False):
+    ax0, ax1, ax2 = axes_row
     for ax in (ax0, ax1, ax2):
         ax.set_xticks([]); ax.set_yticks([])
     if r_img is not None:
@@ -165,18 +177,105 @@ for row, (name, ra, dec) in enumerate(_targets):
         ax2.imshow(res3, origin="lower", cmap="RdBu", vmin=-lim, vmax=lim)
     ax0.set_ylabel(name[:30], fontsize=8)
     ax1.set_xlabel(verdict[:40], fontsize=8)
-    if row == 0:
+    if first_row:
         ax0.set_title("r data (+ = two-PS fit)", fontsize=9)
         ax1.set_title("residual: two point sources", fontsize=9)
-        ax2.set_title("residual: PS + host galaxy", fontsize=9)
-plt.tight_layout()
-plt.savefig("two_psf_fit.png", dpi=120)
-plt.show()
+        ax2.set_title("residual: PS + host galaxy (blue = unmodelled light)", fontsize=8)
 
-print("\nVERDICTS")
-for name, verdict, bands_txt, psf_txt in summary:
-    print(f"  {name:38s} {verdict}")
-    print(f"  {'':38s} {bands_txt}")
-    print(f"  {'':38s} {psf_txt}")
+
+def _is_interesting(verdict):
+    return verdict.startswith("LENS-LIKE") or verdict.startswith("INCONSISTENT")
+
+
+def run_batch(csv_path, out_dir):
+    """
+    Headless, resumable run for the RSP terminal:
+      python rsp_two_psf_fit.py --csv rsp_targets/blended_candidates_r175.csv --out ~/two_psf_results
+    Appends one row per target to <out>/results.csv as it goes (rerun to resume),
+    and saves a PNG for every LENS-LIKE / INCONSISTENT target.
+    """
+    import csv
+    import os
+    import time
+    out_dir = os.path.expanduser(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    res_csv = os.path.join(out_dir, "results.csv")
+    with open(os.path.expanduser(csv_path), newline="") as fh:
+        targets = [(r["name"], float(r["ra"]), float(r["dec"])) for r in csv.DictReader(fh)]
+    done = set()
+    if os.path.exists(res_csv):
+        with open(res_csv, newline="") as fh:
+            done = {r["name"] for r in csv.DictReader(fh)}
+    todo = [t for t in targets if t[0] not in done]
+    print(f"{len(targets)} targets, {len(done)} already done, {len(todo)} to fit -> {res_csv}", flush=True)
+    fields = ["name", "ra", "dec", "verdict", "g", "r", "i", "psf", "utc"]
+    new_file = not os.path.exists(res_csv)
+    t_start = time.time()
+    with open(res_csv, "a", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields)
+        if new_file:
+            w.writeheader()
+        for k, (name, ra, dec) in enumerate(todo, 1):
+            try:
+                per, verdict, psf_txt, r_img, r_fit = fit_target(name, ra, dec)
+            except Exception as exc:
+                per, verdict, psf_txt, r_img, r_fit = {}, f"error: {str(exc)[:100]}", "", None, None
+            cells = {b: (f"{r['verdict']} sep={r['sep_as']:.2f} dmag={r['dmag']:.1f} snr={r['snr_faint']:.0f}"
+                         if r else "--") for b, r in per.items()}
+            w.writerow({"name": name, "ra": ra, "dec": dec, "verdict": verdict,
+                        "g": cells.get("g", "--"), "r": cells.get("r", "--"), "i": cells.get("i", "--"),
+                        "psf": psf_txt, "utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())})
+            fh.flush()
+            flag = "  <== CHECK" if _is_interesting(verdict) else ""
+            eta = (time.time() - t_start) / k * (len(todo) - k) / 60
+            print(f"[{k}/{len(todo)}] {name}: {verdict}{flag}   (ETA {eta:.0f} min)", flush=True)
+            if _is_interesting(verdict) and r_img is not None:
+                f1, ax = plt.subplots(1, 3, figsize=(10, 3.4), squeeze=False)
+                plot_row(ax[0], name, verdict, r_img, r_fit, first_row=True)
+                f1.suptitle(f"{name}  ({ra:.5f}, {dec:.5f})  {bands_text(per)}", fontsize=7)
+                f1.tight_layout()
+                f1.savefig(os.path.join(out_dir, f"{name}.png"), dpi=110)
+                plt.close(f1)
+    # summary
+    with open(res_csv, newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    from collections import Counter
+    counts = Counter(r["verdict"].split(":")[0] for r in rows)
+    print("\nSUMMARY:", dict(counts), flush=True)
+    for r in rows:
+        if _is_interesting(r["verdict"]):
+            print(f"  CHECK  {r['name']}  ({r['ra']}, {r['dec']})  {r['verdict']}", flush=True)
+
+
+def run_notebook(targets):
+    summary = []
+    fig, axes = plt.subplots(len(targets), 3, figsize=(10, 3.3 * len(targets)), squeeze=False)
+    for row, (name, ra, dec) in enumerate(targets):
+        per, verdict, psf_txt, r_img, r_fit = fit_target(name, ra, dec)
+        print(f"[{row + 1}/{len(targets)}] {name}: {verdict}", flush=True)
+        summary.append((name, verdict, bands_text(per), psf_txt))
+        plot_row(axes[row], name, verdict, r_img, r_fit, first_row=(row == 0))
+    plt.tight_layout()
+    plt.savefig("two_psf_fit.png", dpi=120)
+    plt.show()
+    print("\nVERDICTS")
+    for name, verdict, btxt, ptxt in summary:
+        print(f"  {name:38s} {verdict}")
+        print(f"  {'':38s} {btxt}")
+        print(f"  {'':38s} {ptxt}")
+
+
+if _BATCH:
+    _a = _sys.argv
+    _out = _a[_a.index("--out") + 1] if "--out" in _a else "~/two_psf_results"
+    run_batch(_a[_a.index("--csv") + 1], _out)
+else:
+    try:
+        _targets = fit_targets        # noqa: F821  (set in the notebook to fit your own list)
+        print(f"Using fit_targets from the notebook ({len(_targets)} targets)", flush=True)
+    except NameError:
+        _targets = DEFAULT_TARGETS
+        print(f"Using the {len(_targets)} default calibration targets (set fit_targets to change)", flush=True)
+    run_notebook(_targets)
 
 # end of script
