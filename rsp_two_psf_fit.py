@@ -10,14 +10,18 @@ object (e.g. DES J0407-5006) should come out as a consistent DOUBLE; an AGN
 in a host galaxy as PS+HOST.
 
 Usage in a notebook cell:
-    targets = [("name", ra, dec), ...]      # optional; defaults below
+    fit_targets = [("name", ra, dec), ...]  # optional; defaults below
     %run -i ~/Project-Vera-Rubin/rsp_two_psf_fit.py
+
+The PSF for each target and band is measured from the nearest clean
+point-like DP2 object (r 17.5-20.5, 6"-120" away) and held fixed.
 
 Targets can come from:  python dp2_compact_lens_finder.py --mode blended
 
-Validated offline on 288 simulated stamps (test_two_psf.py): real doubles
-recovered 48/48; lone quasars / host galaxies never called DOUBLE (0/144),
-including with a deliberately wrong PSF shape.
+Validated offline (python test_two_psf.py --full, 240 simulated targets):
+doubles recovered 48/48; lone quasars, concentric hosts, off-centre hosts
+and faint irregular galaxies never called LENS-LIKE (0/192), including with
+a deliberately non-Moffat true PSF.
 """
 import os
 import sys
@@ -26,7 +30,7 @@ try:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 except NameError:
     pass
-from two_psf_core import fit_stamp, combine_bands, _model
+from two_psf_core import fit_stamp, fit_psf, combine_bands, _model
 
 
 # ── RSP part ────────────────────────────────────────────────────────────────
@@ -47,6 +51,9 @@ DEFAULT_TARGETS = [
     ("ANT2026us2iq6z7mt45 (single QSO)", 65.33464, -48.03401),
 ]
 STAMP_RADIUS_AS = 5.0
+STAR_RADIUS_AS = 3.0
+STAR_SEARCH_AS = 120.0
+STAR_R_RANGE = (17.5, 20.5)      # bright enough for a clean PSF, not saturated
 BANDS = ("g", "r", "i")
 
 _service = get_tap_service("tap")
@@ -72,43 +79,89 @@ def fetch_stamp(ra, dec, band, radius_as=STAMP_RADIUS_AS):
     return np.asarray(img_h.data, float), (np.asarray(var, float) if var is not None else None), pixscale
 
 
+def find_reference_stars(ra, dec, n=3):
+    """Nearest point-like DP2 objects in a clean magnitude range (excluding the target)."""
+    f_faint = 10 ** (-0.4 * (STAR_R_RANGE[1] - 31.4))
+    f_bright = 10 ** (-0.4 * (STAR_R_RANGE[0] - 31.4))
+    q = (f"SELECT coord_ra, coord_dec, r_psfFlux FROM dp2.Object "
+         f"WHERE CONTAINS(POINT('ICRS', coord_ra, coord_dec), "
+         f"CIRCLE('ICRS', {ra}, {dec}, {STAR_SEARCH_AS / 3600})) = 1 "
+         f"AND refExtendedness = 0 AND r_psfFlux BETWEEN {f_faint:.1f} AND {f_bright:.1f}")
+    rows = list(_service.search(q, maxrec=200))
+    stars = []
+    for r in rows:
+        d = 3600 * np.hypot((float(r["coord_ra"]) - ra) * np.cos(np.radians(dec)), float(r["coord_dec"]) - dec)
+        if d > 6.0:
+            stars.append((d, float(r["coord_ra"]), float(r["coord_dec"])))
+    return [s[1:] for s in sorted(stars)[:n]]
+
+
+def measure_psf(stars, band):
+    """Fit the first reference star that gives a clean Moffat; None if none do."""
+    for sra, sdec in stars:
+        try:
+            img, var, pix = fetch_stamp(sra, sdec, band, STAR_RADIUS_AS)
+            if img is None:
+                continue
+            p = fit_psf(img, var, pix)
+            if 0.4 < p["fwhm_as"] < 2.0 and p["redchi2"] < 20:
+                return p
+        except Exception:
+            continue
+    return None
+
+
 try:
-    _targets = targets            # noqa: F821  (defined in the notebook)
+    _targets = fit_targets        # noqa: F821  (set in the notebook to fit your own list)
+    print(f"Using fit_targets from the notebook ({len(_targets)} targets)")
 except NameError:
     _targets = DEFAULT_TARGETS
+    print(f"Using the {len(_targets)} default calibration targets (set fit_targets to change)")
 
 summary = []
 fig, axes = plt.subplots(len(_targets), 3, figsize=(10, 3.3 * len(_targets)), squeeze=False)
 for row, (name, ra, dec) in enumerate(_targets):
-    per = {}
+    per, psf_note = {}, []
+    stars = find_reference_stars(ra, dec)
+    r_img = None
     for band in BANDS:
         try:
             img, var, pix = fetch_stamp(ra, dec, band)
-            per[band] = fit_stamp(img, var, pix) if img is not None else None
-            if band == "r" and img is not None:
-                r_img, r_fit, r_pix = img, per[band], pix
+            if img is None:
+                per[band] = None
+                continue
+            p = measure_psf(stars, band)
+            psf = (p["alpha"], p["beta"]) if p else None
+            psf_note.append(f"{band}:{p['fwhm_as']:.2f}\"" if p else f"{band}:free")
+            per[band] = fit_stamp(img, var, pix, psf=psf)
+            if band == "r":
+                r_img, r_fit = img, per[band]
         except Exception as exc:
             print(f"  {name} {band}: error {str(exc)[:120]}")
             per[band] = None
     verdict = combine_bands(per)
     bands_txt = "  ".join(
-        f"{b}:{r['verdict']}({r['sep_as']:.2f}\",{r['dmag']:.1f}mag)" if r else f"{b}:--"
+        f"{b}:{r['verdict']}({r['sep_as']:.2f}\",{r['dmag']:.1f}mag,S/N{r['snr_faint']:.0f})" if r else f"{b}:--"
         for b, r in per.items())
-    summary.append((name, verdict, bands_txt))
+    summary.append((name, verdict, bands_txt, f"PSF FWHM from {len(stars)} ref star(s): " + " ".join(psf_note)))
     ax0, ax1, ax2 = axes[row]
     for ax in (ax0, ax1, ax2):
         ax.set_xticks([]); ax.set_yticks([])
-    if per.get("r"):
+    if r_img is not None:
         ny, nx = r_img.shape
         yy, xx = np.mgrid[0:ny, 0:nx].astype(float)
-        p = r_fit["params"]
+        p, psf = r_fit["params"], r_fit["psf"]
+        c2 = p["M2"]
         ax0.imshow(r_img, origin="lower", cmap="gray", norm=simple_norm(r_img, "asinh", percent=99.5))
-        for (x, y) in ((p["M2"][0], p["M2"][1]), (p["M2"][3], p["M2"][4])):
+        for (x, y) in ((c2[0], c2[1]), (c2[3], c2[4])):
             ax0.plot(x, y, "+", color="red", ms=12, mew=1.5)
-        lim = np.nanpercentile(np.abs(r_img - _model("M2", p["M2"], xx, yy)), 99)
-        ax1.imshow(r_img - _model("M2", p["M2"], xx, yy), origin="lower", cmap="RdBu", vmin=-lim, vmax=lim)
-        ax2.imshow(r_img - _model("M3", p["M3"], xx, yy), origin="lower", cmap="RdBu", vmin=-lim, vmax=lim)
-    ax0.set_ylabel(name[:28], fontsize=8)
+        res2 = r_img - _model("M2", p["M2"], xx, yy, psf)
+        res3 = r_img - _model("M3", p["M3"], xx, yy, psf)
+        lim = np.nanpercentile(np.abs(res2), 99)
+        ax1.imshow(res2, origin="lower", cmap="RdBu", vmin=-lim, vmax=lim)
+        ax2.imshow(res3, origin="lower", cmap="RdBu", vmin=-lim, vmax=lim)
+    ax0.set_ylabel(name[:30], fontsize=8)
+    ax1.set_xlabel(verdict[:40], fontsize=8)
     if row == 0:
         ax0.set_title("r data (+ = two-PS fit)", fontsize=9)
         ax1.set_title("residual: two point sources", fontsize=9)
@@ -118,8 +171,9 @@ plt.savefig("two_psf_fit.png", dpi=120)
 plt.show()
 
 print("\nVERDICTS")
-for name, verdict, bands_txt in summary:
+for name, verdict, bands_txt, psf_txt in summary:
     print(f"  {name:38s} {verdict}")
     print(f"  {'':38s} {bands_txt}")
+    print(f"  {'':38s} {psf_txt}")
 
 # end of script

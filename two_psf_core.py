@@ -1,25 +1,32 @@
 """two_psf_core.py — pixel-level model comparison used by rsp_two_psf_fit.py.
 
 Tested offline by test_two_psf.py (no Rubin libraries needed).
+
+Each target stamp is fitted with three models and compared with BIC:
+  M1 SINGLE  : one point source + background
+  M2 DOUBLE  : two point sources + background
+  M3 PS+HOST : point source + broader elliptical galaxy whose centre may sit
+               up to HOST_OFFSET_AS away (off-centre hosts / companions)
+
+Point sources use a Moffat PSF. When a reference star is available its PSF
+(alpha, beta) is measured with fit_psf() and held FIXED, so a "point source"
+must look like a star; that stops two point sources imitating a fuzzy galaxy
+(the false double ANT2026iso5e2auyb2a on 2026-12-01). Without a star the PSF
+width floats (less reliable; flagged psf="free").
 """
-# ── Two-point-source fit: core (pure numpy/scipy, no RSP calls) ────────────
-# Fits each stamp with three models and compares them with BIC:
-#   M1 SINGLE  : one point source (Moffat PSF, free width) + background
-#   M2 DOUBLE  : two point sources sharing the PSF width + background
-#   M3 PS+HOST : point source + broader elliptical galaxy at the same centre
-# A lens blended into one catalog object should prefer M2 in several bands
-# with a consistent separation; an AGN in a host galaxy should prefer M3.
 import numpy as np
 from scipy.optimize import least_squares
 
-BETA = 3.0            # Moffat PSF slope
-BETA_HOST = 1.5       # broader wings for the host galaxy
-DBIC_MIN = 25.0       # required BIC improvement to prefer a model
+BETA_FREE = 3.0        # Moffat slope used only when no reference star
+BETA_HOST = 1.5        # broader wings for the host galaxy
+DBIC_MIN = 25.0        # required BIC improvement to prefer a model
 SEP_RANGE_AS = (0.6, 3.5)
 MAX_FLUX_RATIO = 10.0  # 2.5 mag
+MIN_SNR_FAINT = 8.0    # fainter image must be a significant point source
+HOST_OFFSET_AS = 1.5
 
 
-def _moffat(xx, yy, x0, y0, flux, alpha, beta=BETA, q=1.0, theta=0.0):
+def _moffat(xx, yy, x0, y0, flux, alpha, beta, q=1.0, theta=0.0):
     dx, dy = xx - x0, yy - y0
     c, s = np.cos(theta), np.sin(theta)
     u = c * dx + s * dy
@@ -29,76 +36,126 @@ def _moffat(xx, yy, x0, y0, flux, alpha, beta=BETA, q=1.0, theta=0.0):
     return flux * norm * (1.0 + r2) ** (-beta)
 
 
-def _model(kind, p, xx, yy):
+def _split(p, psf):
+    """Parameter vector = core params [+ alpha if PSF free] + background."""
+    if psf is None:
+        return p[:-2], p[-2], BETA_FREE, p[-1]
+    return p[:-1], psf[0], psf[1], p[-1]
+
+
+def _model(kind, p, xx, yy, psf=None):
+    c, a, beta, b = _split(p, psf)
     if kind == "M1":
-        x0, y0, f1, a, b = p
-        return _moffat(xx, yy, x0, y0, f1, a) + b
+        return _moffat(xx, yy, c[0], c[1], c[2], a, beta) + b
     if kind == "M2":
-        x1, y1, f1, x2, y2, f2, a, b = p
-        return _moffat(xx, yy, x1, y1, f1, a) + _moffat(xx, yy, x2, y2, f2, a) + b
-    x0, y0, f1, a, fg, s, q, th, b = p
+        return _moffat(xx, yy, c[0], c[1], c[2], a, beta) + _moffat(xx, yy, c[3], c[4], c[5], a, beta) + b
+    x0, y0, f1, hx, hy, fg, s, q, th = c
     ag = np.sqrt(a * a + s * s)
-    return _moffat(xx, yy, x0, y0, f1, a) + _moffat(xx, yy, x0, y0, fg, ag, BETA_HOST, q, th) + b
+    return _moffat(xx, yy, x0, y0, f1, a, beta) + _moffat(xx, yy, hx, hy, fg, ag, BETA_HOST, q, th) + b
 
 
-def _fit(kind, p0, lo, hi, img, sig, xx, yy):
-    ok = np.isfinite(img) & np.isfinite(sig) & (sig > 0)
-    p0 = np.clip(p0, np.asarray(lo) + 1e-6, np.asarray(hi) - 1e-6)
-    res = least_squares(lambda p: ((img - _model(kind, p, xx, yy)) / sig)[ok],
-                        p0, bounds=(lo, hi), max_nfev=4000)
+def _sigma(img, var):
+    if var is None or not np.isfinite(var).any():
+        border = np.concatenate([img[:3].ravel(), img[-3:].ravel(), img[:, :3].ravel(), img[:, -3:].ravel()])
+        return np.full_like(img, 1.4826 * np.nanmedian(np.abs(border - np.nanmedian(border))))
+    return np.sqrt(np.clip(np.asarray(var, float), 1e-12, None))
+
+
+def _lsq(fun, p0, lo, hi, n_ok):
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    p0 = np.clip(np.asarray(p0, float), lo + 1e-6, hi - 1e-6)
+    res = least_squares(fun, p0, bounds=(lo, hi), max_nfev=4000)
     chi2 = float(np.sum(res.fun ** 2))
-    return res.x, chi2, chi2 + len(p0) * np.log(ok.sum())
+    try:
+        cov = np.linalg.pinv(res.jac.T @ res.jac)
+        perr = np.sqrt(np.clip(np.diag(cov), 0, None))
+    except Exception:
+        perr = np.full(len(p0), np.nan)
+    return res.x, chi2, chi2 + len(p0) * np.log(n_ok), perr
 
 
-def fit_stamp(img, var, pixscale_as):
-    """Returns dict with BICs, best model and DOUBLE geometry for one stamp."""
+def fit_psf(img, var, pixscale_as):
+    """Fit a reference-star stamp with a free Moffat (alpha, beta)."""
     img = np.asarray(img, float)
     ny, nx = img.shape
     yy, xx = np.mgrid[0:ny, 0:nx].astype(float)
-    if var is None or not np.isfinite(var).any():
-        border = np.concatenate([img[:3].ravel(), img[-3:].ravel(), img[:, :3].ravel(), img[:, -3:].ravel()])
-        sig = np.full_like(img, 1.4826 * np.nanmedian(np.abs(border - np.nanmedian(border))))
-    else:
-        sig = np.sqrt(np.clip(np.asarray(var, float), 1e-12, None))
-    bkg0 = float(np.nanmedian(img))
-    tot = float(np.nansum(img - bkg0))
+    sig = _sigma(img, var)
+    ok = np.isfinite(img) & np.isfinite(sig) & (sig > 0)
+    b0 = float(np.nanmedian(img))
     py, px = np.unravel_index(np.nanargmax(img), img.shape)
-    a0 = 0.8 / pixscale_as / 2.0  # ~0.8" FWHM start
+    tot = float(np.nansum(img - b0))
     big = 10 * abs(tot) + 1.0
+    fun = lambda p: ((img - _moffat(xx, yy, p[0], p[1], p[2], p[3], p[4]) - p[5]) / sig)[ok]
+    p, chi2, _, _ = _lsq(fun, [px, py, tot, 0.4 / pixscale_as, 3.0, b0],
+                         [0, 0, 0, 0.3, 1.3, -big], [nx, ny, big, nx / 2, 10.0, big], ok.sum())
+    a, beta = float(p[3]), float(p[4])
+    fwhm_as = 2 * a * np.sqrt(2 ** (1 / beta) - 1) * pixscale_as
+    return {"alpha": a, "beta": beta, "fwhm_as": float(fwhm_as),
+            "redchi2": chi2 / max(ok.sum() - 6, 1)}
+
+
+def fit_stamp(img, var, pixscale_as, psf=None):
+    """
+    psf: None (free width) or (alpha_px, beta) from fit_psf on a nearby star.
+    Returns dict with verdict, BICs, DOUBLE geometry and parameters.
+    """
+    img = np.asarray(img, float)
+    ny, nx = img.shape
+    yy, xx = np.mgrid[0:ny, 0:nx].astype(float)
+    sig = _sigma(img, var)
+    ok = np.isfinite(img) & np.isfinite(sig) & (sig > 0)
+    n_ok = ok.sum()
+    b0 = float(np.nanmedian(img))
+    tot = float(np.nansum(img - b0))
+    big = 10 * abs(tot) + 1.0
+    py, px = np.unravel_index(np.nanargmax(img), img.shape)
+    a0 = 0.8 / pixscale_as / 2.0
+    tail_p0 = ([a0] if psf is None else []) + [b0]
+    tail_lo = ([0.5] if psf is None else []) + [-big]
+    tail_hi = ([nx / 2] if psf is None else []) + [big]
+
+    def run(kind, core_p0, core_lo, core_hi):
+        fun = lambda p: ((img - _model(kind, p, xx, yy, psf)) / sig)[ok]
+        return _lsq(fun, list(core_p0) + tail_p0, list(core_lo) + tail_lo, list(core_hi) + tail_hi, n_ok)
 
     # M1
-    p1, c1, b1 = _fit("M1", [px, py, tot, a0, bkg0],
-                      [0, 0, 0, 0.5, -big], [nx, ny, big, nx / 2, big], img, sig, xx, yy)
+    p1, _, b1, _ = run("M1", [px, py, tot], [0, 0, 0], [nx, ny, big])
+    c1, a1, beta1, bg1 = _split(p1, psf)
 
-    # M2: second source started at the peak of the M1 residual (outside the core)
-    resid = img - _model("M1", p1, xx, yy)
-    core = (xx - p1[0]) ** 2 + (yy - p1[1]) ** 2 < (0.4 / pixscale_as) ** 2
-    rs = np.where(core, -np.inf, resid)
+    # M2: second source started at the M1 residual peak (outside the core) and its mirror
+    resid = img - _model("M1", p1, xx, yy, psf)
+    core = (xx - c1[0]) ** 2 + (yy - c1[1]) ** 2 < (0.4 / pixscale_as) ** 2
+    rs = np.where(core | ~ok, -np.inf, resid)
     qy, qx = np.unravel_index(np.nanargmax(rs), rs.shape)
     best2 = None
-    for (sx, sy) in [(qx, qy), (2 * p1[0] - qx, 2 * p1[1] - qy)]:
+    for (sx, sy) in [(qx, qy), (2 * c1[0] - qx, 2 * c1[1] - qy)]:
         try:
-            p2, c2, b2 = _fit("M2", [p1[0], p1[1], 0.7 * p1[2], sx, sy, 0.3 * p1[2], p1[3], p1[4]],
-                              [0, 0, 0, 0, 0, 0, 0.5, -big], [nx, ny, big, nx, ny, big, nx / 2, big],
-                              img, sig, xx, yy)
-            if best2 is None or b2 < best2[2]:
-                best2 = (p2, c2, b2)
+            r2 = run("M2", [c1[0], c1[1], 0.7 * c1[2], sx, sy, 0.3 * c1[2]],
+                     [0, 0, 0, 0, 0, 0], [nx, ny, big, nx, ny, big])
+            if best2 is None or r2[2] < best2[2]:
+                best2 = r2
         except Exception:
             pass
-    p2, c2, b2 = best2
+    p2, _, b2, e2 = best2
+    c2, _, _, _ = _split(p2, psf)
 
-    # M3
-    p3, c3, b3 = _fit("M3", [p1[0], p1[1], 0.7 * p1[2], p1[3], 0.3 * p1[2], 2 * p1[3], 0.7, 0.0, p1[4]],
-                      [0, 0, 0, 0.5, 0, 0.5, 0.2, -np.pi, -big],
-                      [nx, ny, big, nx / 2, big, nx, 1.0, np.pi, big], img, sig, xx, yy)
+    # M3: point source + host galaxy (centre free within HOST_OFFSET_AS)
+    off = HOST_OFFSET_AS / pixscale_as
+    p3, _, b3, _ = run("M3",
+                       [c1[0], c1[1], 0.7 * c1[2], c1[0], c1[1], 0.3 * c1[2], 2 * a1, 0.7, 0.0],
+                       [0, 0, 0, c1[0] - off, c1[1] - off, 0, 0.5, 0.2, -np.pi],
+                       [nx, ny, big, c1[0] + off, c1[1] + off, big, nx, 1.0, np.pi])
 
-    sep_as = float(np.hypot(p2[3] - p2[0], p2[4] - p2[1]) * pixscale_as)
-    f_hi, f_lo = max(p2[2], p2[5]), max(min(p2[2], p2[5]), 1e-9)
+    sep_as = float(np.hypot(c2[3] - c2[0], c2[4] - c2[1]) * pixscale_as)
+    fa, fb = float(c2[2]), float(c2[5])
+    i_faint = 5 if fb <= fa else 2
+    f_lo, f_hi = max(min(fa, fb), 1e-9), max(fa, fb)
+    snr_faint = float(f_lo / e2[i_faint]) if np.isfinite(e2[i_faint]) and e2[i_faint] > 0 else 0.0
     ratio = float(f_hi / f_lo)
-    pa = float(np.degrees(np.arctan2(p2[4] - p2[1], p2[3] - p2[0])) % 180.0)
+    pa = float(np.degrees(np.arctan2(c2[4] - c2[1], c2[3] - c2[0])) % 180.0)
     bics = {"M1": b1, "M2": b2, "M3": b3}
     if (b2 < min(b1, b3) - DBIC_MIN and SEP_RANGE_AS[0] <= sep_as <= SEP_RANGE_AS[1]
-            and ratio <= MAX_FLUX_RATIO):
+            and ratio <= MAX_FLUX_RATIO and snr_faint >= MIN_SNR_FAINT):
         verdict = "DOUBLE"
     elif b3 < min(b1, b2) - DBIC_MIN:
         verdict = "PS+HOST"
@@ -107,8 +164,8 @@ def fit_stamp(img, var, pixscale_as):
     else:
         verdict = "AMBIGUOUS"
     return {"verdict": verdict, "bic": bics, "sep_as": sep_as, "flux_ratio": ratio,
-            "dmag": 2.5 * np.log10(ratio), "pa_deg": pa,
-            "params": {"M1": p1, "M2": p2, "M3": p3}}
+            "dmag": 2.5 * np.log10(ratio), "pa_deg": pa, "snr_faint": snr_faint,
+            "psf": psf, "params": {"M1": p1, "M2": p2, "M3": p3}}
 
 
 def combine_bands(per_band):
