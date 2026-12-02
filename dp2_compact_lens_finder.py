@@ -7,8 +7,15 @@ Phase 1 inverted-funnel finder: searches Rubin DP2 directly for compact
 dp2.Object morphology/magnitudes/colors, rejects Gaia DR3 foreground stars,
 and cross-checks SIMBAD.
 
+Modes (--mode):
+  pairs    two separate variable point sources 0.7"-5" apart (original)
+  blended  one bright EXTENDED, quasar-coloured, strongly variable object:
+           compact lenses DP2 merged into one catalog entry (e.g. DES J0407-5006)
+  both
+
 Outputs:
-  outputs/dp2_compact_candidates.csv
+  outputs/dp2_compact_candidates.csv   (pairs)
+  outputs/dp2_blended_candidates.csv   (blended)
   Console shortlist + copy-pasteable `targets = [...]` for RSP cutouts
 """
 
@@ -237,6 +244,145 @@ def check_dp2_object_pair(
         "delta_gi": d_gi,
         "both_point": both_point,
     }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# BLENDED MODE — compact lenses the DP2 catalog merged into one object
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# DES J0407-5006 (images 1.68" apart, 1.25 mag) is resolved by eye in DP2
+# coadds, but DP2 catalogs it as ONE extended object, and the fainter image
+# has only 2 DIA detections. The pair search above therefore can't find it.
+#
+# Signature used here: a bright DP2 Object flagged EXTENDED, with quasar-like
+# colours, sitting on a strongly variable DiaObject. A lone quasar should be
+# point-like; a variable "extended" quasar is either a blended lens (what we
+# want) or an AGN in a visible host galaxy (the main contaminant). This step is
+# only a pre-selection: the two-point-source pixel fit in the RSP notebook
+# (rsp_two_psf_fit cell) separates the two.
+
+OUT_BLENDED_CSV = Path("outputs/dp2_blended_candidates.csv")
+BLEND_MIN_NDIA = 15          # strongly variable
+BLEND_MATCH_AS = 1.0         # DiaObject within 1" of the Object centroid
+BLEND_R_BRIGHT = 16.0        # brighter than this: saturation / stars
+BLEND_R_FAINT = 22.5         # fainter than this: morphology unreliable
+BLEND_MAX_GR = 0.6           # quasar-like colours (psf mags)
+BLEND_MAX_RI = 0.6
+BLEND_MIN_EXT = 0.5
+
+
+def check_blended_object(obj: Optional[dict], ndia: int, dist_arcsec: float) -> tuple[bool, str]:
+    """Pure pre-selection for a blended compact lens (see block comment)."""
+    if obj is None:
+        return False, "no_dp2_object"
+    if ndia < BLEND_MIN_NDIA:
+        return False, f"few_DIA({ndia})"
+    if dist_arcsec > BLEND_MATCH_AS:
+        return False, f"DIA_offset({dist_arcsec:.2f}\")"
+    ext = obj.get("ext", float("nan"))
+    if not (math.isfinite(ext) and ext >= BLEND_MIN_EXT):
+        return False, "point_like"
+    r = obj.get("r_mag", float("nan"))
+    if not (math.isfinite(r) and BLEND_R_BRIGHT <= r <= BLEND_R_FAINT):
+        return False, "mag_range"
+    g, i = obj.get("g_mag", float("nan")), obj.get("i_mag", float("nan"))
+    if math.isfinite(g) and g - r > BLEND_MAX_GR:
+        return False, f"red_g-r({g - r:.2f})"
+    if math.isfinite(i) and r - i > BLEND_MAX_RI:
+        return False, f"red_r-i({r - i:.2f})"
+    return True, "OK"
+
+
+def main_blended(fields=None, use_gaia: bool = True, top_n: int = 30) -> int:
+    service = get_tap_service()
+    OUT_BLENDED_CSV.parent.mkdir(parents=True, exist_ok=True)
+    fields = fields or DDF_FIELDS
+    flux_faint = 10 ** (-0.4 * (BLEND_R_FAINT - LSST_ZP_NJY))
+    flux_bright = 10 ** (-0.4 * (BLEND_R_BRIGHT - LSST_ZP_NJY))
+    match_chord = 2.0 * math.sin(math.radians(BLEND_MATCH_AS / 3600.0) / 2.0)
+
+    print("=" * 70)
+    print("DP2 BLENDED-LENS PRE-SELECTION (variable + extended + quasar colours)")
+    print("=" * 70)
+    rows = []
+    for field_name, f_ra, f_dec in fields:
+        t0 = time.time()
+        cone = f"CIRCLE('ICRS', {f_ra}, {f_dec}, {SEARCH_RADIUS_DEG})"
+        dres = service.search(
+            f"SELECT diaObjectId, ra, dec, nDiaSources FROM dp2.DiaObject "
+            f"WHERE CONTAINS(POINT('ICRS', ra, dec), {cone}) = 1 AND nDiaSources >= {BLEND_MIN_NDIA}",
+            maxrec=50000)
+        ores = service.search(
+            f"SELECT objectId, coord_ra, coord_dec, g_psfFlux, r_psfFlux, i_psfFlux, "
+            f"refExtendedness, r_extendedness FROM dp2.Object "
+            f"WHERE CONTAINS(POINT('ICRS', coord_ra, coord_dec), {cone}) = 1 "
+            f"AND r_psfFlux >= {flux_faint:.1f} AND r_psfFlux <= {flux_bright:.1f} "
+            f"AND refExtendedness >= {BLEND_MIN_EXT}",
+            maxrec=100000)
+        if len(dres) == 0 or len(ores) == 0:
+            print(f"  {field_name:<10}  DIA={len(dres):>6}  ext.Objects={len(ores):>6}  -> 0 ({time.time() - t0:.1f}s)")
+            continue
+        dtab, otab = dres.to_table(), ores.to_table()
+        d_ra = np.asarray(dtab["ra"], float)
+        d_dec = np.asarray(dtab["dec"], float)
+        dtree = cKDTree(_radec_to_xyz(d_ra, d_dec))
+        o_ra = np.asarray(otab["coord_ra"], float)
+        o_dec = np.asarray(otab["coord_dec"], float)
+        hits = dtree.query_ball_point(_radec_to_xyz(o_ra, o_dec), r=match_chord)
+        n_pass, reasons = 0, {}
+        for k, idxs in enumerate(hits):
+            if not idxs:
+                continue
+            j = max(idxs, key=lambda m: int(dtab["nDiaSources"][m]))
+            row = otab[k]
+            ext_val = row["refExtendedness"]
+            if np.ma.is_masked(ext_val) or ext_val is None:
+                ext_val = row["r_extendedness"]
+            obj = {
+                "objectId": int(row["objectId"]),
+                "g_mag": _njy_to_mag(row["g_psfFlux"]),
+                "r_mag": _njy_to_mag(row["r_psfFlux"]),
+                "i_mag": _njy_to_mag(row["i_psfFlux"]),
+                "ext": float(ext_val) if not np.ma.is_masked(ext_val) and ext_val is not None else float("nan"),
+            }
+            dist = _ang_sep_arcsec(o_ra[k], o_dec[k], d_ra[j], d_dec[j])
+            ok, why = check_blended_object(obj, int(dtab["nDiaSources"][j]), dist)
+            if not ok:
+                key = why.split("(")[0]
+                reasons[key] = reasons.get(key, 0) + 1
+                continue
+            n_pass += 1
+            rows.append({
+                "field": field_name, "objectId": obj["objectId"],
+                "diaObjectId": int(dtab["diaObjectId"][j]),
+                "ra": round(float(o_ra[k]), 6), "dec": round(float(o_dec[k]), 6),
+                "ndia": int(dtab["nDiaSources"][j]), "dia_offset_as": round(dist, 2),
+                "r_mag": round(obj["r_mag"], 2),
+                "g_r": round(obj["g_mag"] - obj["r_mag"], 2) if math.isfinite(obj["g_mag"]) else None,
+                "r_i": round(obj["r_mag"] - obj["i_mag"], 2) if math.isfinite(obj["i_mag"]) else None,
+                "ext": round(obj["ext"], 2),
+            })
+        print(f"  {field_name:<10}  DIA={len(dres):>6}  ext.Objects={len(ores):>6}  -> {n_pass} pre-selected "
+              f"({time.time() - t0:.1f}s)  rejected: {reasons}")
+
+    df = pd.DataFrame(rows)
+    if len(df) and use_gaia:
+        print(f"\nGaia DR3 check on {len(df)} pre-selected objects...")
+        flags = [_check_gaia_star(r.ra, r.dec) for r in df.itertuples()]
+        df["gaia"] = [f[1] for f in flags]
+        df = df[[not f[0] for f in flags]].reset_index(drop=True)
+    if len(df):
+        df = df.sort_values(["ndia", "r_mag"], ascending=[False, True]).reset_index(drop=True)
+    df.to_csv(OUT_BLENDED_CSV, index=False)
+    print(f"\n✓ {len(df)} blended-lens pre-selections saved to {OUT_BLENDED_CSV}")
+    print("  Most are expected to be AGN in host galaxies; the RSP two-point-source fit decides.")
+    if len(df):
+        print("\n# Paste into the RSP two-point-source fit cell:")
+        print("targets = [")
+        for idx, r in df.head(top_n).iterrows():
+            print(f'    ("{r["field"]}_{idx + 1}_r{r["r_mag"]:.1f}", {r["ra"]}, {r["dec"]}),')
+        print("]")
+    return 0
 
 
 def main() -> int:
@@ -471,4 +617,17 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import argparse
+    ap = argparse.ArgumentParser(description="DP2 compact lens finder")
+    ap.add_argument("--mode", choices=["pairs", "blended", "both"], default="pairs",
+                    help="pairs: two separate variable point sources (original); "
+                         "blended: variable + extended + quasar-coloured single objects; both")
+    ap.add_argument("--no-gaia", action="store_true", help="blended mode: skip Gaia DR3 star check")
+    ap.add_argument("--top", type=int, default=30, help="blended mode: targets to print for RSP")
+    a = ap.parse_args()
+    rc = 0
+    if a.mode in ("pairs", "both"):
+        rc |= main()
+    if a.mode in ("blended", "both"):
+        rc |= main_blended(use_gaia=not a.no_gaia, top_n=a.top)
+    raise SystemExit(rc)

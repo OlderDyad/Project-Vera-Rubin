@@ -34,6 +34,7 @@ import requests
 import rubin_survey_v3
 from dp2_compact_lens_finder import (
     MIN_NDIA_SOURCES,
+    check_blended_object,
     SIMBAD_TAP_URL,
     _ang_sep_arcsec,
     _check_gaia_star,
@@ -50,6 +51,7 @@ LASAIR_1053_URL = "https://lasair.lsst.ac.uk/watchlists/1053/"
 # key: substring of the SIMBAD main_id
 KNOWN_LEQ_GEOMETRY = {
     "J1838-3427": {"sep": 1.0, "flux_ratio": 27.0, "ref": "Winn+2000 (astro-ph/0008036)"},
+    "J0407-5006": {"sep": 1.68, "flux_ratio": 3.2, "ref": "Anguita+2018 (MNRAS 480, 5017)"},
 }
 SEP_MATCH_TOL_AS = 0.5
 MAX_DMAG_RULE = 3.0
@@ -214,6 +216,7 @@ def run_control_b_simbad_leq(service, lasair_rows: list[dict]) -> int:
 
     print(f"Known southern LeQ/LeQ? inside DP2 footprint: {len(in_dp2)}/{len(unique_leq)}")
     real_positive = []
+    blended_recovered = []
     for u, dias, objs in in_dp2:
         print(f"  HIT {u['id']} ({u['otype']}) at ({u['ra']:.4f}, {u['dec']:.4f}): dp2.DiaObj={len(dias)}, dp2.Obj={len(objs)}")
         geo = _known_geometry(u["id"])
@@ -225,6 +228,16 @@ def run_control_b_simbad_leq(service, lasair_rows: list[dict]) -> int:
                 print(f"    -> NOT RECOVERABLE by current rules: dmag {dmag_pub:.1f} > {MAX_DMAG_RULE}")
         else:
             print("    published geometry unknown - add it to KNOWN_LEQ_GEOMETRY to verify any passing pair")
+        if dias:
+            best_dia = max(dias, key=lambda d: int(d["nDiaSources"]))
+            bobj = _fetch_nearest_dp2_object(service, float(best_dia["ra"]), float(best_dia["dec"]), radius_arcsec=1.5)
+            bdist = (_ang_sep_arcsec(float(best_dia["ra"]), float(best_dia["dec"]), bobj["ra"], bobj["dec"])
+                     if bobj else 99.0)
+            bok, bwhy = check_blended_object(bobj, int(best_dia["nDiaSources"]), bdist)
+            tag = "  ==> RECOVERED by blended pre-selection (pixel fit decides)" if bok else ""
+            if bok:
+                blended_recovered.append(u["id"])
+            print(f"    blended mode: nDIA={int(best_dia['nDiaSources'])} -> {bok} ({bwhy}){tag}")
         if len(dias) >= 2:
             for i in range(len(dias)):
                 for j in range(i + 1, len(dias)):
@@ -248,6 +261,10 @@ def run_control_b_simbad_leq(service, lasair_rows: list[dict]) -> int:
     summary = ", ".join(real_positive) if real_positive else "NONE available yet"
     print(f"\nReal-data positive controls in DP2 (passing pair matches published geometry): "
           f"{len(real_positive)} - {summary}")
+    bsum = ", ".join(blended_recovered) if blended_recovered else "none"
+    print(f"Known lenses recovered by blended pre-selection: {len(blended_recovered)} - {bsum}")
+    if not any("J0407-5006" in b for b in blended_recovered):
+        print("  WARNING: DES J0407-5006 (visible double in DP2 coadds) NOT recovered by blended mode")
     return len(real_positive)
 
 
@@ -304,6 +321,21 @@ def run_control_c_synthetic() -> None:
     ok, reason, _ = check_dp2_object_pair(qso_a, qso_b, 0.40)
     assert (not ok) and reason == "sep_outside_window", f"C1d failed: {ok}, {reason}"
     print("  [PASS] C1d: Synthetic sub-PSF pair (0.4\") -> FAIL (sep_outside_window)")
+
+    # Blended mode, using the real DP2 values seen on 2026-12-01
+    j0407 = {"objectId": 4807, "g_mag": 18.46, "r_mag": 18.10, "i_mag": 17.81, "ext": 1.0}
+    ok, why = check_blended_object(j0407, 30, 0.1)
+    assert ok, f"C1e failed: {why}"
+    print("  [PASS] C1e: DES J0407-5006 DP2 values (ext=1, nDIA=30) -> blended pre-selection PASS")
+    ok, why = check_blended_object({**j0407, "ext": 0.0}, 30, 0.1)
+    assert not ok and why == "point_like", f"C1f failed: {why}"
+    print("  [PASS] C1f: lone point-like quasar -> FAIL (point_like)")
+    ok, why = check_blended_object({**j0407, "g_mag": 19.6}, 30, 0.1)
+    assert not ok and why.startswith("red_g-r"), f"C1g failed: {why}"
+    print("  [PASS] C1g: red galaxy colours (g-r 1.5) -> FAIL (red_g-r)")
+    ok, why = check_blended_object(j0407, 2, 0.1)
+    assert not ok and why.startswith("few_DIA"), f"C1h failed: {why}"
+    print("  [PASS] C1h: weakly variable (nDIA=2) -> FAIL (few_DIA)")
 
     # ── C2: 18-day Rubin-cadence DRW quasar under SETTINGS_RUBIN (2d bins) ──
     old_settings = rubin_survey_v3.SETTINGS
