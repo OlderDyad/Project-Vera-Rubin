@@ -55,6 +55,11 @@ The four pairs 15–27″ apart would need a galaxy group or cluster as the lens
   - In 2016 the two W5 images changed in opposite directions at the same time, which is not what lensed images do.
   - See [figures/gaia_dr4_EUC-W5_delay.png](figures/gaia_dr4_EUC-W5_delay.png).
 - Gaia (2014–2020) plus Rubin LSST (2025 onward) will give about a 10-year baseline for these southern targets. That is long enough for multi-year delays.
+- **Joint multi-instrument delay fit** (`joint_delay_fit.py`, results in `gaia_dr4_delay_fits.csv`). Gaia and Rubin light curves are fitted together:
+  - one shared quasar light curve (damped random walk), with image B delayed;
+  - a free offset for each image in each instrument;
+  - slow independent microlensing drifts in each image.
+  Gaia alone gives no detection: EUC-W5 +890 d has a 54% false-alarm probability and EUC-W7 +1000 d has 12%. Simulations of W5 with mock Rubin seasons recover a real 300–950-day delay in about 10–20% of cases from Gaia alone, and about 45% with Gaia plus 5 years of Rubin. Drop a Rubin export at `library/rubin_<alias>.csv` and rerun `gaia_dr4_lightcurves.py` to include it.
 
 ## Time-delay estimates
 

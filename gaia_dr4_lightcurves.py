@@ -7,6 +7,7 @@ time-delay search with an honest chance estimate.
 
 Input : library/gaia_dr4_gravlens_library_matches.csv  (library <-> Gaia DR4 GravLens matches)
 Output: library/gaia_dr4_lightcurves.csv               (visit-averaged G flux per image)
+        library/gaia_dr4_delay_fits.csv                (ZDCF + joint multi-instrument GP delay fit)
         library/gaia_dr4_variability.csv               (rms, reduced chi2 per image)
         library/figures/gaia_dr4_<alias>_delay.png     (light curves + ZDCF vs chance band)
 
@@ -30,6 +31,9 @@ Result 2026-12-08: all quasars vary; EUC-W5 (both images, 52 visits each) peak
 r=0.57 at +950 d is NOT significant (false-alarm 22-46%). Gaia alone cannot
 measure these delays; Gaia 2014-2020 + Rubin LSST 2025+ gives a ~10-year baseline.
 
+Joint fit: joint_delay_fit.py (Gaia + Rubin, per-instrument offsets, microlensing).
+Drop a Rubin export at library/rubin_<alias>.csv and rerun to include it.
+
 Usage:  python gaia_dr4_lightcurves.py
 """
 import io
@@ -44,11 +48,15 @@ import numpy as np
 import pandas as pd
 
 from lc_utils import zdcf
+import joint_delay_fit
 
 GAIA_TAP = "https://gea.esac.esa.int/tap-server/tap/sync"
 LIB = "library"
 MATCHES = os.path.join(LIB, "gaia_dr4_gravlens_library_matches.csv")
 SUBARCSEC = {"EDFS-a_239", "EDFS-b_321"}
+# Rubin ForcedSource exports to add to the joint fit when available (image,band,expMidptMJD,psfFlux,psfFluxErr)
+RUBIN = {al: p for al, p in (("EUC-W5", "library/rubin_EUC-W5.csv"), ("EUC-W7", "library/rubin_EUC-W7.csv"))
+         if os.path.exists(p)}
 LAG_RANGE, N_BINS, MIN_PAIRS, N_SIM = (-1500, 1500), 30, 11, 300
 
 
@@ -131,6 +139,7 @@ def main():
     pd.DataFrame(var).to_csv(os.path.join(LIB, "gaia_dr4_variability.csv"), index=False)
     print(pd.DataFrame(var).to_string(index=False))
 
+    fits = []
     for al, lst in lcs.items():
         lst = sorted(lst, key=lambda x: -len(x[2]))
         if len(lst) < 2 or len(lst[1][2]) < 15 or al in SUBARCSEC:
@@ -140,7 +149,14 @@ def main():
         i = np.nanargmax(r)
         peaks, band = chance(a, b)
         fap = np.mean(peaks >= r[i])
-        print(f"{al}: peak r={r[i]:.2f} at lag {lc[i]:+.0f} d; chance of a peak this high = {fap:.0%}")
+        print(f"{al}: ZDCF peak r={r[i]:.2f} at lag {lc[i]:+.0f} d; chance of a peak this high = {fap:.0%}")
+        jf = joint_delay_fit.fit(os.path.join(LIB, "gaia_dr4_lightcurves.csv"), al, rubin_csv=RUBIN.get(al))
+        print(f"{al}: joint GP fit {jf['delay']:+.0f} d (68% {jf['lo']:+.0f}..{jf['hi']:+.0f}), "
+              f"false-alarm {jf['false_alarm']:.0%}, instruments {', '.join(jf['instruments'])}")
+        fits.append({"library_alias": al, "zdcf_peak_r": round(r[i], 2), "zdcf_lag_d": lc[i], "zdcf_false_alarm": round(fap, 2),
+                     "gp_delay_d": jf["delay"], "gp_lo_d": jf["lo"], "gp_hi_d": jf["hi"],
+                     "gp_false_alarm": round(jf["false_alarm"], 2), "instruments": "+".join(jf["instruments"]),
+                     "n_points": jf["n_points"], "detected": jf["false_alarm"] < 0.01})
         fig, ax = plt.subplots(2, 1, figsize=(9, 7))
         for (v, lab) in ((a, f"{la} c{ca}"), (b, f"{lb} c{cb}")):
             mag = -2.5 * np.log10(v.f) + 25.6874
@@ -156,6 +172,7 @@ def main():
         plt.tight_layout()
         plt.savefig(os.path.join(LIB, "figures", f"gaia_dr4_{al}_delay.png"), dpi=120)
         plt.close(fig)
+    pd.DataFrame(fits).to_csv(os.path.join(LIB, "gaia_dr4_delay_fits.csv"), index=False)
 
 
 if __name__ == "__main__":

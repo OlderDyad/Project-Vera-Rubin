@@ -1,0 +1,3 @@
+library_alias,zdcf_peak_r,zdcf_lag_d,zdcf_false_alarm,gp_delay_d,gp_lo_d,gp_hi_d,gp_false_alarm,instruments,n_points,detected
+EUC-W5,0.57,950.0,0.45,890.0,870.0,910.0,0.54,gaia_G,104,False
+EUC-W7,0.44,750.0,0.82,1000.0,970.0,1190.0,0.12,gaia_G,78,False
