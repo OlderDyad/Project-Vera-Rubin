@@ -35,6 +35,27 @@ The four pairs 15–27″ apart would need a galaxy group or cluster as the lens
 - `track`: which search found it.
 - `confidence`, `evidence`, `against`, `status`, `date_added`, `figure`.
 
+## Related lists in this folder
+
+**`euclid_he2026_lensed_qso_candidates.csv`: 26 external candidates.** These are lensed-quasar candidates from the Euclid DR1 catalogue search by He, Tang & Shu 2026 (arXiv:2611.39459), in the same columns as `lens_candidates.csv`.
+- We added an SIS delay estimate to each (see below). Ten have estimated delays of 100 days or more.
+- None has a Gaia DR4 lens component within 3″.
+- They are listed for cross-reference and Rubin follow-up. They are not our discoveries, so please cite the original paper.
+
+**`gaia_dr4_gravlens_library_matches.csv`: our candidates in Gaia DR4.** These are matches between our candidates and the Gaia DR4 gravitational-lens tables (`gaiadr4.grav_lens_component`, released 2026-12-02).
+- Gaia DR4 independently lists 7 of our candidates as quasars or lens components. Its quasar redshifts agree with ours:
+  - EDFS-b_321 (z 1.74, two components) and EDFS-a_239 (z 1.47).
+  - EUC-W5 (z 1.75 / 1.77, both images), EUC-W6 (z 1.61) and EUC-W7 (z 1.33).
+  - EUC-W4 (z 1.13), 7″ from our position.
+
+**`gaia_dr4_lightcurves.csv`, `gaia_dr4_variability.csv`: Gaia light curves.** These hold the per-image Gaia G-band light curves from July 2014 to January 2020, averaged per visit, with a variability summary. They come from `gaia_dr4_lightcurves.py`.
+- Every quasar varies: reduced χ² is 5.7 and 10.7 for the two EUC-W5 images, 50 for EUC-W6 and 31 for EUC-W7.
+- Gaia blends sub-arcsecond pairs (EDFS-a_239, EDFS-b_321) in a way that changes with scan direction, so their Gaia variability is unreliable.
+- A delay search between the two well-sampled images of EUC-W5 finds a highest correlation of r = 0.57 at +950 d. Unrelated quasars with the same sampling give a peak that high 45% of the time, so **no delay is detected**.
+  - In 2016 the two W5 images changed in opposite directions at the same time, which is not what lensed images do.
+  - See [figures/gaia_dr4_EUC-W5_delay.png](figures/gaia_dr4_EUC-W5_delay.png).
+- Gaia (2014–2020) plus Rubin LSST (2025 onward) will give about a 10-year baseline for these southern targets. That is long enough for multi-year delays.
+
 ## Time-delay estimates
 
 The delay is estimated with a singular isothermal sphere (SIS) lens model using the separation and VIS flux ratio, over lens redshifts from 0.3 to 0.8 × z_source (`delay_estimate.py`).
@@ -70,6 +91,8 @@ Full workflow, calibration and the contaminants found so far are in [`Docs/LENS_
 - SIMBAD.
 - CatWISE2020 / AllWISE.
 - Euclid Q1 strong-lens catalogue (Zenodo 15025832).
+- Gaia DR4 (ESA Gaia archive; `gaiadr4.grav_lens_component`, `gaiadr4.grav_lens_observation`).
+- He, Tang & Shu 2026, arXiv:2611.39459 (external Euclid DR1 candidates).
 
 ## Citing / contact
 
