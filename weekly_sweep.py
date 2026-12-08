@@ -13,6 +13,7 @@ import argparse
 import csv
 import datetime
 import math
+import os
 import re
 import sqlite3
 import subprocess
@@ -352,6 +353,7 @@ def main() -> int:
 
     _log("=== Weekly Rubin/LSST Sweep Started ===")
     before_count = _count_candidates()
+    failed_steps = []
 
     if not args.vet_only:
         try:
@@ -361,15 +363,21 @@ def main() -> int:
             _log(f"ANTARES seed refresh failed (continuing with existing seeds): {exc}")
 
         py = str(PYTHON_EXE if PYTHON_EXE.exists() else Path(sys.executable))
+        # Under Task Scheduler stdout is a pipe, so Python defaults to cp1252 and the
+        # box-drawing characters in the banners crash the child scripts. Force UTF-8
+        # (inherited by run_pipeline.py's own child scripts too).
+        child_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
 
         for cmd in (
             [py, "rubin_survey_v3.py", "--seeds", "seeds/antares_lsst_seeds.csv", "--settings", "rubin", "--workers", "4"],
             [py, "run_pipeline.py", "--mode", "rubin", "--analysis-only"],
         ):
             _log(f"Running: {' '.join(cmd)}")
-            proc = subprocess.run(cmd, cwd=str(BASE_DIR), capture_output=True, text=True)
+            proc = subprocess.run(cmd, cwd=str(BASE_DIR), capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", env=child_env)
             if proc.returncode != 0:
                 _log(f"Command failed ({proc.returncode}): {proc.stderr[-500:]}")
+                failed_steps.append(cmd[1])
 
     lasair = check_lasair_watchlists()
     _log(f"Lasair watchlists: {lasair}")
@@ -385,9 +393,11 @@ def main() -> int:
         f"{len(survivors)} vetted survivor(s) (DB total={after_count}, +{new_count} raw). "
         f"Lasair 1053={lasair.get(1053)}, 1192={euclid_matches}."
     )
+    if failed_steps:
+        summary = f"FAILED: {', '.join(failed_steps)} (see outputs/weekly_sweep.log). " + summary
     _log(f"Sweep complete: {summary}")
 
-    if survivors or has_euclid:
+    if survivors or has_euclid or failed_steps:
         send_windows_notification("Rubin LSST Candidate Alert", summary)
     else:
         _log("0 vetted survivors and 0 Euclid DR1 matches — desktop notification suppressed.")

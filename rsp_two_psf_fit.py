@@ -22,7 +22,8 @@ rerun the same command to resume):
     nohup python rsp_two_psf_fit.py --csv rsp_targets/blended_candidates_r175.csv \
           --out ~/two_psf_results > ~/two_psf_results.log 2>&1 &
     tail -f ~/two_psf_results.log          # watch progress (Ctrl+C stops watching only)
-Results: ~/two_psf_results/results.csv, plus a PNG for every LENS-LIKE target.
+Results: ~/two_psf_results/results.csv (with both component positions, A = brighter),
+plus a PNG for every LENS-LIKE target. Then on your PC:  python vet_lens_candidates.py
 
 Targets come from:  python dp2_compact_lens_finder.py --mode blended
 
@@ -82,7 +83,7 @@ def fetch_stamp(ra, dec, band, radius_as=STAMP_RADIUS_AS):
          f"AND CONTAINS(POINT('ICRS', {ra}, {dec}), s_region) = 1")
     rows = _service.search(q).to_table()
     if len(rows) == 0:
-        return None, None, None
+        return None, None, None, None
     dl = DatalinkResults.from_result_url(rows["access_url"][0], session=_auth)
     sq = SodaQuery.from_resource(dl, dl.get_adhocservice_by_id("cutout-sync"), session=_auth)
     sq.circle = (ra * u.deg, dec * u.deg, (radius_as / 3600) * u.deg)
@@ -92,7 +93,8 @@ def fetch_stamp(ra, dec, band, radius_as=STAMP_RADIUS_AS):
     var_h = named.get("VARIANCE")
     pixscale = float(np.mean(proj_plane_pixel_scales(WCS(img_h.header).celestial)) * 3600.0)
     var = var_h.data if var_h is not None and var_h.data is not None else None
-    return np.asarray(img_h.data, float), (np.asarray(var, float) if var is not None else None), pixscale
+    wcs = WCS(img_h.header).celestial
+    return np.asarray(img_h.data, float), (np.asarray(var, float) if var is not None else None), pixscale, wcs
 
 
 def find_reference_stars(ra, dec, n=3):
@@ -116,7 +118,7 @@ def measure_psf(stars, band):
     """Fit the first reference star that gives a clean Moffat; None if none do."""
     for sra, sdec in stars:
         try:
-            img, var, pix = fetch_stamp(sra, sdec, band, STAR_RADIUS_AS)
+            img, var, pix, _ = fetch_stamp(sra, sdec, band, STAR_RADIUS_AS)
             if img is None:
                 continue
             p = fit_psf(img, var, pix)
@@ -128,13 +130,14 @@ def measure_psf(stars, band):
 
 
 def fit_target(name, ra, dec):
-    """Fit one target in g, r, i. Returns (per_band, verdict, psf_txt, r_img, r_fit)."""
+    """Fit one target in g, r, i. Returns (per_band, verdict, psf_txt, r_img, r_fit, comps).
+    comps = [(ra_A, dec_A), (ra_B, dec_B)] from the r-band two-PS fit (A = brighter), or None."""
     per, psf_note = {}, []
     stars = find_reference_stars(ra, dec)
-    r_img = r_fit = None
+    r_img = r_fit = r_wcs = None
     for band in BANDS:
         try:
-            img, var, pix = fetch_stamp(ra, dec, band)
+            img, var, pix, wcs = fetch_stamp(ra, dec, band)
             if img is None:
                 per[band] = None
                 continue
@@ -143,13 +146,19 @@ def fit_target(name, ra, dec):
             psf_note.append(f"{band}:{p['fwhm_as']:.2f}\"" if p else f"{band}:free")
             per[band] = fit_stamp(img, var, pix, psf=psf)
             if band == "r":
-                r_img, r_fit = img, per[band]
+                r_img, r_fit, r_wcs = img, per[band], wcs
         except Exception as exc:
             print(f"    {name} {band}: error {str(exc)[:120]}", flush=True)
             per[band] = None
     verdict = combine_bands(per)
     psf_txt = f"PSF FWHM from {len(stars)} ref star(s): " + " ".join(psf_note)
-    return per, verdict, psf_txt, r_img, r_fit
+    comps = None
+    if r_fit is not None and r_wcs is not None:
+        c, _, _, _ = two_psf_core._split(r_fit["params"]["M2"], r_fit["psf"])
+        pa = [float(v) for v in r_wcs.pixel_to_world_values(c[0], c[1])]
+        pb = [float(v) for v in r_wcs.pixel_to_world_values(c[3], c[4])]
+        comps = [tuple(pa), tuple(pb)] if c[2] >= c[5] else [tuple(pb), tuple(pa)]
+    return per, verdict, psf_txt, r_img, r_fit, comps
 
 
 def bands_text(per):
@@ -208,23 +217,28 @@ def run_batch(csv_path, out_dir):
             done = {r["name"] for r in csv.DictReader(fh)}
     todo = [t for t in targets if t[0] not in done]
     print(f"{len(targets)} targets, {len(done)} already done, {len(todo)} to fit -> {res_csv}", flush=True)
-    fields = ["name", "ra", "dec", "verdict", "g", "r", "i", "psf", "utc"]
+    fields = ["name", "ra", "dec", "verdict", "g", "r", "i", "psf", "utc", "ra_a", "dec_a", "ra_b", "dec_b"]
     new_file = not os.path.exists(res_csv)
+    if not new_file:                     # resume: keep the existing file's columns
+        with open(res_csv, newline="") as fh:
+            fields = next(csv.reader(fh))
     t_start = time.time()
     with open(res_csv, "a", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=fields)
+        w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
         if new_file:
             w.writeheader()
         for k, (name, ra, dec) in enumerate(todo, 1):
             try:
-                per, verdict, psf_txt, r_img, r_fit = fit_target(name, ra, dec)
+                per, verdict, psf_txt, r_img, r_fit, comps = fit_target(name, ra, dec)
             except Exception as exc:
-                per, verdict, psf_txt, r_img, r_fit = {}, f"error: {str(exc)[:100]}", "", None, None
+                per, verdict, psf_txt, r_img, r_fit, comps = {}, f"error: {str(exc)[:100]}", "", None, None, None
             cells = {b: (f"{r['verdict']} sep={r['sep_as']:.2f} dmag={r['dmag']:.1f} snr={r['snr_faint']:.0f}"
                          if r else "--") for b, r in per.items()}
             w.writerow({"name": name, "ra": ra, "dec": dec, "verdict": verdict,
                         "g": cells.get("g", "--"), "r": cells.get("r", "--"), "i": cells.get("i", "--"),
-                        "psf": psf_txt, "utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())})
+                        "psf": psf_txt, "utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+                        "ra_a": f"{comps[0][0]:.6f}" if comps else "", "dec_a": f"{comps[0][1]:.6f}" if comps else "",
+                        "ra_b": f"{comps[1][0]:.6f}" if comps else "", "dec_b": f"{comps[1][1]:.6f}" if comps else ""})
             fh.flush()
             flag = "  <== CHECK" if _is_interesting(verdict) else ""
             eta = (time.time() - t_start) / k * (len(todo) - k) / 60
@@ -251,7 +265,7 @@ def run_notebook(targets):
     summary = []
     fig, axes = plt.subplots(len(targets), 3, figsize=(10, 3.3 * len(targets)), squeeze=False)
     for row, (name, ra, dec) in enumerate(targets):
-        per, verdict, psf_txt, r_img, r_fit = fit_target(name, ra, dec)
+        per, verdict, psf_txt, r_img, r_fit, comps = fit_target(name, ra, dec)
         print(f"[{row + 1}/{len(targets)}] {name}: {verdict}", flush=True)
         summary.append((name, verdict, bands_text(per), psf_txt))
         plot_row(axes[row], name, verdict, r_img, r_fit, first_row=(row == 0))

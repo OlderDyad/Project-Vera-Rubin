@@ -1,5 +1,25 @@
+> **CURRENT WORKFLOW (2026-12-02):** see `Docs/LENS_SEARCH_WORKFLOW.md`.
+> It has the compact-lens commands (dp2_compact_lens_finder.py -> rsp_two_psf_fit.py -> vet_lens_candidates.py),
+> the vetting rules, calibration facts, contaminants, candidates and the archival-checks checklist.
+> The notes below are older and kept for reference.
+
 cd E:\Downloads\rubin_discovery_toolkit\rubin_discovery
 .venv64\Scripts\Activate.ps1
+
+.venv64\Scripts\Activate.ps1
+python run_pipeline.py --mode ztf    # weekly maintenance
+
+.venv64\Scripts\Activate.ps1
+python run_pipeline.py --mode rubin  # when Rubin alerts resume
+
+.venv64\Scripts\Activate.ps1
+python run_pipeline.py --mode full   # both at once, correct settings for each
+
+
+On blind_pair_finder_v3.py — that error is expected and easy to fix. You tried running it from your local Windows PowerShell, but that script only exists on the RSP (it was uploaded via the JupyterLab browser interface, never saved locally). Two options:
+
+Run it where it lives — go to https://olderdryad.nb.data.lsst.cloud/nb/user/olderdryad/lab, open a terminal there, and run python ~/notebooks/blind_pair_finder_v3.py
+Or if you want a local copy too, I can regenerate the file for you to download and keep in your rubin_discovery folder for reference (though it still needs lsst.rsp, so it can only actually run on the RSP)
 
 One script to rule them all:
 python run_pipeline.py --seeds seeds/castles_wide_seeds.csv --workers 4

@@ -272,6 +272,9 @@ BLEND_R_FAINT = 22.5         # fainter than this: morphology unreliable
 BLEND_MAX_GR = 0.6           # quasar-like colours (psf mags)
 BLEND_MAX_RI = 0.6
 BLEND_MIN_EXT = 0.5
+BLEND_GAIA_MATCH_AS = 2.0     # Gaia star (parallax or proper motion > 5 sigma) within 2" -> reject.
+                              # Moving stars leave dipole residuals that DP2 counts as variability;
+                              # on 2026-12-02 they were 10 of 36 two-PSF "LENS-LIKE" verdicts.
 
 
 def check_blended_object(obj: Optional[dict], ndia: int, dist_arcsec: float) -> tuple[bool, str]:
@@ -363,6 +366,16 @@ def main_blended(fields=None, use_gaia: bool = True, top_n: int = 30) -> int:
         o_dec = np.asarray(otab["coord_dec"], float)
         hits = dtree.query_ball_point(_radec_to_xyz(o_ra, o_dec), r=match_chord)
         n_pass, reasons = 0, {}
+        gaia_tree, gaia_note = None, "off"
+        if use_gaia:
+            try:
+                from crossmatch_utils import gaia_star_positions
+                g_ra, g_dec = gaia_star_positions(f_ra, f_dec, SEARCH_RADIUS_DEG + 0.01)
+                gaia_tree = cKDTree(_radec_to_xyz(g_ra, g_dec)) if len(g_ra) else None
+                gaia_note = f"{len(g_ra)} Gaia stars"
+            except Exception as exc:
+                gaia_note = f"Gaia FAILED ({str(exc)[:60]}) - field unchecked"
+        gaia_chord = 2.0 * math.sin(math.radians(BLEND_GAIA_MATCH_AS / 3600.0) / 2.0)
         for k, idxs in enumerate(hits):
             if not idxs:
                 continue
@@ -384,8 +397,13 @@ def main_blended(fields=None, use_gaia: bool = True, top_n: int = 30) -> int:
                 key = why.split("(")[0]
                 reasons[key] = reasons.get(key, 0) + 1
                 continue
+            if gaia_tree is not None and gaia_tree.query_ball_point(
+                    _radec_to_xyz(np.array([o_ra[k]]), np.array([o_dec[k]]))[0], r=gaia_chord):
+                reasons["gaia_star"] = reasons.get("gaia_star", 0) + 1
+                continue
             n_pass += 1
             rows.append({
+                "gaia_checked": gaia_tree is not None or gaia_note.endswith("0 Gaia stars"),
                 "field": field_name, "objectId": obj["objectId"],
                 "diaObjectId": int(dtab["diaObjectId"][j]),
                 "ra": round(float(o_ra[k]), 6), "dec": round(float(o_dec[k]), 6),
@@ -396,14 +414,11 @@ def main_blended(fields=None, use_gaia: bool = True, top_n: int = 30) -> int:
                 "ext": round(obj["ext"], 2),
             })
         print(f"  {field_name:<10}  DIA={len(dres):>6}  ext.Objects={len(ores):>6}  -> {n_pass} pre-selected "
-              f"({time.time() - t0:.1f}s)  rejected: {reasons}")
+              f"({time.time() - t0:.1f}s, {gaia_note})  rejected: {reasons}")
 
-    df = pd.DataFrame(rows)
-    if len(df) and use_gaia:
-        print(f"\nGaia DR3 check on {len(df)} pre-selected objects...")
-        flags = [_check_gaia_star(r.ra, r.dec) for r in df.itertuples()]
-        df["gaia"] = [f[1] for f in flags]
-        df = df[[not f[0] for f in flags]].reset_index(drop=True)
+    cols = ["gaia_checked", "field", "objectId", "diaObjectId", "ra", "dec", "ndia",
+            "dia_offset_as", "r_mag", "g_r", "r_i", "ext"]
+    df = pd.DataFrame(rows, columns=cols)
     if len(df):
         df = df.sort_values(["ndia", "r_mag"], ascending=[False, True]).reset_index(drop=True)
     df.to_csv(OUT_BLENDED_CSV, index=False)
@@ -664,7 +679,9 @@ if __name__ == "__main__":
     ap.add_argument("--mode", choices=["pairs", "blended", "both"], default="pairs",
                     help="pairs: two separate variable point sources (original); "
                          "blended: variable + extended + quasar-coloured single objects; both")
-    ap.add_argument("--no-gaia", action="store_true", help="blended mode: skip Gaia DR3 star check")
+    ap.add_argument("--no-gaia", action="store_true",
+                    help="blended mode: skip the Gaia DR3 star check (not recommended: moving stars "
+                         "were the largest false-positive class)")
     ap.add_argument("--top", type=int, default=30, help="blended mode: targets to print for RSP")
     a = ap.parse_args()
     rc = 0
